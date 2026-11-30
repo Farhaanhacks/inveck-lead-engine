@@ -187,12 +187,26 @@ type Source = () => Promise<string[][]>;
  * is made, so it can never be picked twice (a lead that failed to be made is made on the next run). With
  * too few firms, the ones there are go out and the shortfall is recorded per associate.
  */
+const CA_PAUSE_KEY = 'caPausedUntil';
+
+/** The India day CA firms start being given again, while the draw is paused (a future day); '' when it isn't. A draw by hand is paused too. */
+export async function caPausedUntil(db: Db, now = new Date()): Promise<string> {
+  const [row] = await db.select().from(settings).where(eq(settings.key, CA_PAUSE_KEY));
+  return typeof row?.value === 'string' && row.value > istDay(now) ? row.value : '';
+}
+
+/** Pauses the CA firm draw until `day` (it resumes that day), or resumes it now with ''. Leads already given carry on as before. */
+export async function setCaPause(db: Db, day: string): Promise<void> {
+  await db.insert(settings).values({ key: CA_PAUSE_KEY, value: day }).onConflictDoUpdate({ target: settings.key, set: { value: day } });
+}
+
 export async function runCaDraw(
   db: Db,
   opts: { now?: Date; force?: boolean; random?: () => number; source?: Source } = {},
 ): Promise<CaDrawRecord | null> {
   const now = opts.now ?? new Date();
   const day = istDay(now);
+  if (await caPausedUntil(db, now)) return null;
   if (!opts.force && !drawDue(now)) return null;
   const creds = googleCredentials();
   if (!opts.source && !creds) return null;

@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { getDb, resetDbForTests, type Db } from '@/lib/db';
 import { clients, leads, sheetFirms, users } from '@/lib/db/schema';
-import { CA_PER_ASSOCIATE, caAssociates, firmKey, getCaDraw, parseFirms, runCaDraw, toContactRow } from '@/lib/ca-sheet';
+import { CA_PER_ASSOCIATE, caAssociates, caPausedUntil, firmKey, getCaDraw, parseFirms, runCaDraw, setCaPause, toContactRow } from '@/lib/ca-sheet';
 
 let db: Db;
 beforeEach(async () => {
@@ -119,6 +119,20 @@ describe('the daily CA allocation', () => {
     expect((await db.select().from(sheetFirms)).map((r) => r.company)).not.toContain('FIRM 1 & CO');
     expect((await db.select().from(sheetFirms)).map((r) => r.company)).not.toContain('FIRM 2 & CO');
     expect(await runCaDraw(db, { now: new Date('2026-09-26T05:00:00Z'), source: async () => sheet(5) })).toBeNull(); // Saturday
+  });
+
+  it('gives no CA firms while paused (a draw by hand too), and carries on from the day it is paused until', async () => {
+    await setCaPause(db, '2026-10-05');
+    expect(await caPausedUntil(db, monday)).toBe('2026-10-05');
+    expect(await draw(10)).toBeNull();
+    expect(await draw(10, monday, 1, { force: true })).toBeNull();
+    expect(await db.select().from(sheetFirms)).toHaveLength(0);
+    // The day it resumes, the draw runs as usual; a pause in the past means nothing.
+    const resume = new Date('2026-10-05T03:30:00Z');
+    expect(await caPausedUntil(db, resume)).toBe('');
+    expect((await draw(10, resume))!.drawn).toBe(10);
+    await setCaPause(db, '');
+    expect(await caPausedUntil(db, monday)).toBe('');
   });
 
   it('finds Anchal and Puja whatever the spelling or capitalisation, and assigns only to them', async () => {

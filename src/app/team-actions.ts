@@ -21,8 +21,8 @@ import { logActivity } from '@/lib/activity';
 import { clockIn, clockOut } from '@/lib/attendance';
 import { canReassign } from '@/lib/assign';
 import { runDailyDraw, topUpDraw } from '@/lib/draw';
-import { runCaDraw } from '@/lib/ca-sheet';
-import { CALL_FEEDBACK, CLIENT_OUTCOMES, cleanPhone, CONTACT_FIELDS, NOT_INTERESTED, validTrackerValue, type TrackerField } from '@/lib/tracker';
+import { runCaDraw, setCaPause } from '@/lib/ca-sheet';
+import { CALL_FEEDBACK, CLIENT_OUTCOMES, cleanDay, cleanPhone, CONTACT_FIELDS, NOT_INTERESTED, validTrackerValue, type TrackerField } from '@/lib/tracker';
 import { mayActOn } from '@/lib/access';
 import { addPhone, dropFirstPhone, putPhoneBack, waNumber } from '@/lib/phones';
 import { ON_A_CALL, recordConsent, undoCallConsent, WA_DETAILS_STEP } from '@/lib/whatsapp/contacts';
@@ -677,6 +677,15 @@ export async function updateContactAction(form: FormData) {
 /** The Edit point of contact form on Today: the same save, answering with a message for the form to show. */
 export async function saveContactFormAction(_prev: ContactFormState, form: FormData): Promise<ContactFormState> {
   return saveContactFromForm(form);
+}
+
+/** Pauses the CA firm draw until a day (it resumes that day), or resumes it now (administrators). */
+export async function setCaPauseAction(form: FormData) {
+  const user = await requireUser();
+  if (user.role !== 'admin') return;
+  const day = cleanDay(str(form, 'until'));
+  await setCaPause(await getDb(), day > istDay() ? day : '');
+  for (const p of ['/team', '/today']) revalidatePath(p);
 }
 
 /** Runs today's morning draw straight away (administrators), or tops up a short one from companies added since. */

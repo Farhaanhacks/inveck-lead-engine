@@ -7,10 +7,10 @@ import { PageHeader } from '@/components/page-header';
 import { DRAW_SEGMENTS, drawPool, getDraw, handedOut, quotaOf, quotaTotal, runDailyDraw, shortfalls, teamQuotas, teamTotal, topUpDraw } from '@/lib/draw';
 import { LOGISTICS, MANUFACTURING } from '@/lib/db/seed';
 import { istDay } from '@/lib/tasks';
-import { CA_PER_ASSOCIATE, getCaDraw, runCaDraw } from '@/lib/ca-sheet';
+import { CA_PER_ASSOCIATE, caPausedUntil, getCaDraw, runCaDraw } from '@/lib/ca-sheet';
 import { googleCredentials } from '@/lib/google-sheet';
 import { getSettings } from '@/lib/settings';
-import { drawNowAction, saveDrawQuotaAction } from '@/app/team-actions';
+import { drawNowAction, saveDrawQuotaAction, setCaPauseAction } from '@/app/team-actions';
 import { refetchProgress, startRefetchIfWaiting } from '@/lib/run-driver';
 
 const hours = (m: number) => (m ? `${Math.floor(m / 60)}h ${String(Math.round(m % 60)).padStart(2, '0')}m` : '—');
@@ -31,6 +31,7 @@ export default async function TeamPage({ searchParams }: PageProps<'/team'>) {
   await runCaDraw(db).catch(() => null);
   const caConfigured = !!googleCredentials();
   const caDraw = await getCaDraw(db);
+  const caPause = await caPausedUntil(db);
   await startRefetchIfWaiting();
   const refetch = await refetchProgress();
   const resetRecent = refetch.recent;
@@ -192,6 +193,21 @@ export default async function TeamPage({ searchParams }: PageProps<'/team'>) {
         <p className="text-xs text-muted">
           Every working day Anchal and Puja are each given {CA_PER_ASSOCIATE} CA firms picked at random from the master sheet, {CA_PER_ASSOCIATE * 2} in all, never a firm given before. They are separate from the Manufacturing and 3PL draw above, and never fill it.
         </p>
+        <form action={setCaPauseAction} className="mt-3 flex flex-wrap items-center gap-2 text-sm">
+          {caPause ? (
+            <>
+              <span className="font-medium text-warning-ink">Paused: no new CA firms are given until {caPause}.</span>
+              <button className="btn-secondary">Resume now</button>
+            </>
+          ) : (
+            <>
+              <label htmlFor="ca-pause" className="text-ink-2">Pause new CA firms until</label>
+              <input id="ca-pause" type="date" name="until" required min={istDay()} className="field h-9 w-auto py-1.5" />
+              <button className="btn-secondary">Pause</button>
+              <span className="text-xs text-muted">They are given again from that day. CA firms already given keep their steps.</span>
+            </>
+          )}
+        </form>
         {!caConfigured ? (
           <p className="mt-2 text-xs text-warning-ink">The sheet isn&apos;t connected yet: add the service-account key as GOOGLE_SERVICE_ACCOUNT_JSON on the server (see the README).</p>
         ) : caDraw ? (
