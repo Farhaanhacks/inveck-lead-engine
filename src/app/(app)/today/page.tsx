@@ -19,12 +19,11 @@ import { icps, leads, people, users, type Lead, type Person, type Task, type Wha
 import { contactPriority, icpFor, tierOf, type Tier } from '@/lib/tiers';
 import { getCurrentUser, listBdas } from '@/lib/users';
 import { assignUnowned } from '@/lib/assign';
-import { allocateCompanies, COMPANIES_PER_DAY, COMPANY_SHEET_SOURCE } from '@/lib/company-sheet';
+import { allocateCompanies, COMPANY_SHEET_SOURCE } from '@/lib/company-sheet';
 import { runCaDraw } from '@/lib/ca-sheet';
 import { getAttendance } from '@/lib/attendance';
 import {
   companyProgress,
-  DAILY_CALL_TARGET,
   DAILY_CA_TARGET,
   DAILY_COMPANY_TARGET,
   worksCaFirms,
@@ -94,25 +93,6 @@ const OUTCOME_LABEL: Record<string, string> = {
   done: 'Sent',
   skipped: 'Skipped',
 };
-
-function Counter({ label, done, goal, note }: { label: string; done: number; goal?: number; note?: string }) {
-  const pct = goal ? Math.min(100, Math.round((done / goal) * 100)) : 0;
-  return (
-    <div className="card p-4">
-      <div className="text-xs text-muted">{label}</div>
-      <div className="mt-1 text-2xl font-semibold tabular-nums">
-        {done}
-        {goal ? <span className="text-sm font-normal text-muted"> / {goal}</span> : null}
-      </div>
-      {note ? <div className="text-xs text-muted">{note}</div> : null}
-      {goal ? (
-        <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-surface-2" role="img" aria-label={`${pct}% of the daily target`}>
-          <div className="h-full rounded-full bg-accent" style={{ width: `${pct}%` }} />
-        </div>
-      ) : null}
-    </div>
-  );
-}
 
 function Reach({ lead, emails = [] }: { lead: Lead; emails?: string[] }) {
   return (
@@ -480,13 +460,15 @@ function CompanyCard({
   const total = counted.length;
   const ticked = counted.filter((r) => r.done).length;
   return (
-    <li className="px-5 py-4" data-company={lead.id}>
+    <li className={`border-l-4 px-5 py-4 ${group.priority ? 'border-warning-ink' : ticked === total && total > 0 ? 'border-good-ink' : 'border-transparent'}`} data-company={lead.id}>
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0">
-          <Link href={`/leads/${lead.id}`} className="font-medium hover:underline">{lead.company}</Link>
+          <Link href={`/leads/${lead.id}`} className="text-base font-semibold hover:underline">{lead.company}</Link>
           {lead.city && <span className="ml-1.5 text-sm text-muted">{lead.city}</span>}
+          {lead.headcount ? <span className="ml-1.5 text-xs text-muted">· {lead.headcount} people</span> : null}
           {group.priority && <span className="ml-2 rounded bg-warning-soft px-1.5 py-0.5 text-[11px] font-medium text-warning-ink">Callback</span>}
-          <span className="ml-2 text-xs text-muted">{roundLabel(group.round)} · <span className="tabular-nums">{ticked} of {total} done</span></span>
+          <span className="ml-2 rounded-full bg-accent-soft px-2 py-0.5 text-xs font-medium text-accent">{roundLabel(group.round)}</span>
+          <span className={`ml-1.5 rounded-full px-2 py-0.5 text-xs tabular-nums ${ticked === total && total > 0 ? 'bg-good-soft text-good-ink' : 'bg-neutral-soft text-ink-2'}`}>{ticked} of {total} done</span>
           <div className="text-sm text-ink-2">
             {lead.contactName}
             {lead.contactTitle ? <span className="text-muted">, {lead.contactTitle}</span> : null}
@@ -740,7 +722,7 @@ export default async function TodayPage({ searchParams }: PageProps<'/today'>) {
 
   return (
     <>
-      <PageHeader title={own ? `Hello ${bda}!` : `${bda}'s day`} description={`${formatDate(new Date())}. Work the list from the top: callbacks, demos and new inbound leads come first.`}>
+      <PageHeader title={own ? `Hello ${bda}!` : `${bda}'s day`} description={`${formatDate(new Date())}. Your companies for the day: call, then WhatsApp, then email. Callbacks come first.`}>
         {me.role === 'admin' && team.length > 0 && (
           <AutoFilterForm className="flex items-center gap-2">
             <label htmlFor="user" className="sr-only">Show the list of</label>
@@ -767,36 +749,58 @@ export default async function TodayPage({ searchParams }: PageProps<'/today'>) {
         </div>
       )}
 
-      <section className="card mb-6 flex flex-wrap items-center justify-between gap-3 px-5 py-3 text-sm">
-        <div>
-          <span className="font-medium">{bda}</span>
-          <span className="ml-3 text-ink-2">
-            {attendance?.clockInAt
-              ? attendance.clockOutAt
-                ? `Clocked in ${formatTime(attendance.clockInAt)}, out ${formatTime(attendance.clockOutAt)}`
-                : `Clocked in at ${formatTime(attendance.clockInAt)}`
-              : 'Not clocked in'}
-            {attendance ? <span className="text-muted">{` · first seen ${formatTime(attendance.firstSeenAt)}`}</span> : null}
-          </span>
+      <section className="card mb-6 overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line bg-surface-2 px-5 py-3 text-sm">
+          <div>
+            <span className="font-medium">{bda}</span>
+            <span className="ml-3 text-ink-2">
+              {attendance?.clockInAt
+                ? attendance.clockOutAt
+                  ? `Clocked in ${formatTime(attendance.clockInAt)}, out ${formatTime(attendance.clockOutAt)}`
+                  : `Clocked in at ${formatTime(attendance.clockInAt)}`
+                : 'Not clocked in'}
+            </span>
+          </div>
+          {own && me.id ? (
+            attendance?.clockInAt && !attendance.clockOutAt ? (
+              <form action={clockOutAction}><button className="btn-secondary">Clock out</button></form>
+            ) : (
+              <form action={clockInAction}><button className="btn-primary">{attendance?.clockOutAt ? 'Clock in again' : 'Clock in'}</button></form>
+            )
+          ) : null}
         </div>
-        {own && me.id ? (
-          attendance?.clockInAt && !attendance.clockOutAt ? (
-            <form action={clockOutAction}><button className="btn-secondary">Clock out</button></form>
-          ) : (
-            <form action={clockInAction}><button className="btn-primary">{attendance?.clockOutAt ? 'Clock in again' : 'Clock in'}</button></form>
-          )
-        ) : null}
+        <div className="px-5 py-4">
+          <div className="flex flex-wrap items-end justify-between gap-2">
+            <div>
+              <div className="text-xs text-muted">Companies done today</div>
+              <div className="text-3xl font-semibold tabular-nums">
+                {progress.done}
+                <span className="text-base font-normal text-muted"> of {Math.max(given, DAILY_COMPANY_TARGET)}</span>
+              </div>
+            </div>
+            <div className="text-right text-xs text-muted">
+              {given} given today{progress.backlog ? ` · ${progress.backlog} carried forward` : ''}
+            </div>
+          </div>
+          <div className="mt-2 h-2 overflow-hidden rounded-full bg-surface-2" role="img" aria-label="Companies done today">
+            <div className="h-full rounded-full bg-accent" style={{ width: `${Math.min(100, Math.round((progress.done / Math.max(1, given, DAILY_COMPANY_TARGET)) * 100))}%` }} />
+          </div>
+          <dl className="mt-4 grid grid-cols-2 gap-3 text-sm sm:grid-cols-4">
+            {[
+              ['Calls', `${counts.callAttempts}`],
+              ['Connected', `${counts.connectedCalls}`],
+              ['WhatsApp', `${counts.whatsappSent}`],
+              ['Emails', `${counts.emailsDone}`],
+            ].map(([label, v]) => (
+              <div key={label} className="rounded-lg border border-line px-3 py-2">
+                <dt className="text-xs text-muted">{label}</dt>
+                <dd className="text-lg font-semibold tabular-nums">{v}</dd>
+              </div>
+            ))}
+          </dl>
+          {caProgress && <p className="mt-3 text-xs text-muted">CA reach-outs today: {caProgress.done} of {DAILY_CA_TARGET}{caProgress.backlog ? ` (incl. ${caProgress.backlog} backlog)` : ''}</p>}
+        </div>
       </section>
-
-      <div className={`mb-6 grid grid-cols-2 gap-4 md:grid-cols-3 ${caProgress ? 'xl:grid-cols-7' : 'xl:grid-cols-6'}`}>
-        <Counter label="Companies given today" done={given} goal={COMPANIES_PER_DAY} />
-        <Counter label="Companies done today" done={progress.done} goal={DAILY_COMPANY_TARGET} note={progress.backlog ? `incl. ${progress.backlog} carried forward` : undefined} />
-        {caProgress && <Counter label="CA reach-outs today" done={caProgress.done} goal={DAILY_CA_TARGET} note={caProgress.backlog ? `incl. ${caProgress.backlog} backlog` : undefined} />}
-        <Counter label="Calls attempted" done={counts.callAttempts} goal={DAILY_CALL_TARGET} />
-        <Counter label="Connected calls" done={counts.connectedCalls} />
-        <Counter label="WhatsApp sent" done={counts.whatsappSent} />
-        <Counter label="Emails sent" done={counts.emailsDone} />
-      </div>
 
       {funnel.length > 0 && (
         <div className="card mb-6 flex flex-wrap items-center gap-x-5 gap-y-2 px-5 py-3 text-sm">
@@ -1050,7 +1054,7 @@ export default async function TodayPage({ searchParams }: PageProps<'/today'>) {
               {upcoming.companies === 1 ? 'company' : 'companies'}: they appear here that morning.
             </>
           ) : (
-            'Nothing due. New companies the engine researches appear here with their calls, WhatsApp messages and emails.'
+            'Nothing due. Your 50 companies for the day appear here on each working day; ask an administrator to upload the company sheet if none have come.'
           )}
           <div className="mt-3"><Link href="/leads" className="btn-secondary">See your leads</Link></div>
         </div>

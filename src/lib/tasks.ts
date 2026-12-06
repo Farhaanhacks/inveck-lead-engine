@@ -19,7 +19,7 @@ export const MAX_CALL_ATTEMPTS = 5;
 /** Calls each person should attempt in a day. */
 export const DAILY_CALL_TARGET = 20;
 /** Companies each person should complete in a day (every step done). */
-export const DAILY_COMPANY_TARGET = 20;
+export const DAILY_COMPANY_TARGET = 50;
 /** CA firms reached in a day, for the people who work CA firms (CA_TEAM). */
 export const DAILY_CA_TARGET = 20;
 /** Who works CA firms, by first name: they get their own daily CA count, apart from the companies. */
