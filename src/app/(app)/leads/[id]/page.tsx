@@ -2,11 +2,8 @@ import { AddPointOfContact } from '@/components/add-point-of-contact';
 import { PhoneLinks } from '@/components/phone-links';
 import { BackLink } from '@/components/nav-history';
 import Link from 'next/link';
-import { after } from 'next/server';
 import { contactPriority, icpFor, tierOf, type Tier } from '@/lib/tiers';
 import { TierBadge } from '@/components/tier-badge';
-import { basedAbroad } from '@/lib/pipeline/employer';
-import { candidateRank } from '@/lib/pipeline/contacts';
 import { notFound } from 'next/navigation';
 import { and, asc, desc, eq, gt, or } from 'drizzle-orm';
 import { getDb } from '@/lib/db';
@@ -23,30 +20,18 @@ import { waConfig } from '@/lib/whatsapp/cloud';
 import { canMessage, CONSENT_WAYS, planWhatsApp, waContacts } from '@/lib/whatsapp/contacts';
 import { setWhatsAppConsentAction } from '../../../whatsapp-actions';
 import { StatusPill } from '@/components/status-pill';
-import { CopyButton } from '@/components/copy-button';
 import { SubmitButton } from '@/components/submit-button';
 import { getCurrentUser, listBdas } from '@/lib/users';
 import { canReassign } from '@/lib/assign';
 import { assignOwnerAction } from '../../../team-actions';
-import { tidyContacts } from '@/lib/verify-contacts';
-import { fillMissingDrafts, redraftForContact } from '@/lib/pipeline/redraft';
-import { liveServices } from '@/lib/run-driver';
-import { contactAvailability, contactGeography, evidenceLabel, evidenceSource, evidenceTone, fitAssessment, isCorporateContact, riskAssessment, TONE_CLASS, type Assessment } from '@/lib/fit-view';
-import { KIND_LABEL } from '@/lib/pipeline/fit';
-import { REASSESSABLE } from '@/lib/reassess';
 import {
   addLeadAsClientAction,
-  confirmFitAction,
   makePrimaryAction,
   markLeftAction,
-  markNotFitAction,
   deleteLeadAction,
-  reassessFitAction,
   restoreLeadAction,
-  sendFollowUpAction,
   setLeadStatusAction,
   updateLeadAction,
-  writeFollowUpAction,
 } from '../../../actions';
 
 function Section({ title, children, aside }: { title: string; children: React.ReactNode; aside?: React.ReactNode }) {
@@ -72,7 +57,7 @@ function StatusButton({ id, action, label, primary }: { id: number; action: stri
 }
 
 function FollowUpCard({ lead, rounds }: { lead: Lead; rounds: Task[] }) {
-  const numbers = [1, 2, 3, 4, 5];
+  const numbers = [1, 2];
   const stateOf = (n: number) => {
     const mine = rounds.filter((t) => t.followUpRound === n);
     if (!mine.length) return { label: 'Not planned', tone: 'text-muted', due: '' };
@@ -82,11 +67,9 @@ function FollowUpCard({ lead, rounds }: { lead: Lead; rounds: Task[] }) {
     const done = mine.filter((t) => t.doneAt).length;
     return { label: `${done} of ${mine.length} steps done`, tone: due < istDay() ? 'text-warning-ink' : 'text-ink-2', due };
   };
-  const nextEmail = rounds.filter((t) => t.kind === 'email' && !t.doneAt).sort((a, b) => a.followUpRound - b.followUpRound)[0];
-  const open = lead.status !== 'Deleted' && !!nextEmail;
   return (
     <Section title="Follow-up sequence" aside={<span className="rounded-full bg-neutral-soft px-2 py-0.5 text-xs font-medium text-ink-2">Day 1: {formatDate(new Date(`${lead.followUpStartedOn}T12:00:00+05:30`))}</span>}>
-      <p className="mb-3 text-xs text-muted">Five follow-ups, every other working day after the call that started it (weekends and holidays skipped). A connected call stops it; after Follow-up 5 the lead moves to Deleted.</p>
+      <p className="mb-3 text-xs text-muted">Two follow-ups, on the next two working days after the first day (weekends and holidays skipped). A connected call stops it; after Follow-up 2 the company is done.</p>
       <ul className="divide-y divide-line text-sm">
         {numbers.map((n) => {
           const s = stateOf(n);
@@ -99,190 +82,10 @@ function FollowUpCard({ lead, rounds }: { lead: Lead; rounds: Task[] }) {
           );
         })}
       </ul>
-      {open && lead.followUpBody ? (
-        <form action={sendFollowUpAction} className="mt-4 space-y-3 border-t border-line pt-4">
-          <input type="hidden" name="id" value={lead.id} />
-          <div>
-            <div className="flex items-center justify-between">
-              <label htmlFor="followUpSubject" className="label">Follow-up {nextEmail.followUpRound} subject</label>
-              <CopyButton text={lead.followUpSubject} />
-            </div>
-            <input id="followUpSubject" name="followUpSubject" defaultValue={lead.followUpSubject} className="field" />
-          </div>
-          <div>
-            <div className="flex items-center justify-between">
-              <label htmlFor="followUpBody" className="label">Body</label>
-              <CopyButton text={lead.followUpBody} />
-            </div>
-            <textarea id="followUpBody" name="followUpBody" defaultValue={lead.followUpBody} rows={6} className="field leading-relaxed" />
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <SubmitButton pendingText="Saving…">Mark follow-up {nextEmail.followUpRound} as sent</SubmitButton>
-            <button name="skip" value="1" className="btn-secondary">Skip</button>
-          </div>
-          <p className="text-xs text-muted">Nothing is sent from here: send it from your own mailbox, then mark it as sent.</p>
-        </form>
-      ) : open ? (
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
-          <p className="text-sm text-ink-2">The AI writes the next follow-up email with the next research run, or now if you prefer.</p>
-          <form action={writeFollowUpAction}>
-            <input type="hidden" name="id" value={lead.id} />
-            <SubmitButton className="btn-secondary" pendingText="Writing…">Write it now</SubmitButton>
-          </form>
-        </div>
-      ) : null}
     </Section>
   );
 }
 
-
-function Pill({ a }: { a: Pick<Assessment, 'label' | 'tone'> }) {
-  return <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium ${TONE_CLASS[a.tone]}`}>{a.label}</span>;
-}
-
-/** A link only for a real web address (sources come from websites and search results). */
-function SourceLink({ url }: { url: string }) {
-  if (!/^https?:\/\//i.test(url)) return null;
-  let label = url;
-  try {
-    const u = new URL(url);
-    label = `${u.hostname.replace(/^www\./, '')}${u.pathname.length > 1 ? u.pathname : ''}`;
-  } catch {}
-  return (
-    <a href={url} target="_blank" rel="noreferrer" className="break-all text-xs text-accent hover:underline" title={url}>
-      {label.length > 60 ? `${label.slice(0, 59)}…` : label}
-    </a>
-  );
-}
-
-/**
- * The four separate judgements on a lead: whether the company fits the ICP (with the evidence for
- * each criterion), commercial risk, whether there's someone to contact, and whether they're at this site.
- */
-function AssessmentCard({ lead, primary, listed, canAct }: { lead: Lead; primary?: Person; listed: Person[]; canAct: boolean }) {
-  const fit = fitAssessment(lead);
-  const risk = riskAssessment(lead);
-  const items: [string, Assessment, string][] = [
-    ['Company fit', fit ?? { label: 'Not researched yet', tone: 'neutral', detail: '' }, lead.fitScore != null ? `ICP fit ${lead.fitScore}/10` : ''],
-    ['Commercial risk', risk, ''],
-    ['Contact availability', contactAvailability(lead, listed), ''],
-    ['Contact geography', contactGeography(lead, primary), ''],
-  ];
-  const reviewable = canAct && (REASSESSABLE as readonly string[]).includes(lead.status);
-  // Flagged before research (no segment, or one no active ICP has): fix the segment, then reassess.
-  const segmentProblem = lead.fitStatus === 'review' && !lead.assessedIcp;
-  const decision = fit?.detail ?? '';
-  const aiReason = lead.fitStatus && lead.fitReason && lead.fitReason !== lead.fitDecision ? lead.fitReason : '';
-  return (
-    <section className="card p-5">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h2 className="text-sm font-semibold">Assessment</h2>
-          <p className="mt-0.5 text-xs text-muted">
-            {lead.assessedIcp ? `Checked against the ${lead.assessedIcp} ICP${lead.assessedAt ? ` on ${formatDate(lead.assessedAt)}` : ''}. ` : ''}
-            Company fit, commercial risk and contacts are judged separately.
-          </p>
-        </div>
-        {reviewable && (
-          <div className="flex flex-wrap gap-2">
-            <form action={reassessFitAction}>
-              <input type="hidden" name="id" value={lead.id} />
-              <SubmitButton className="btn-secondary" pendingText="Queuing…">Reassess fit</SubmitButton>
-            </form>
-            {!segmentProblem && (
-              <details className="relative">
-                <summary className="btn-primary list-none [&::-webkit-details-marker]:hidden">Confirm fit</summary>
-                <form action={confirmFitAction} className="card absolute right-0 z-10 mt-2 w-80 space-y-2 p-4 shadow-lg">
-                  <input type="hidden" name="id" value={lead.id} />
-                  <p className="text-sm font-medium">Confirm {lead.company} fits?</p>
-                  <label htmlFor="confirm-note" className="label">Why (optional)</label>
-                  <textarea id="confirm-note" name="note" rows={2} className="field" placeholder="e.g. Chassis maker with 4 plants; insolvency doesn't change the fit" />
-                  <p className="text-xs text-muted">Your call stands over the AI&apos;s. Contacts are found and drafts written next; the earlier assessment stays on the timeline.</p>
-                  <SubmitButton pendingText="Confirming…">Confirm fit</SubmitButton>
-                </form>
-              </details>
-            )}
-            {lead.status === 'Disqualified' && lead.fitStatus === 'review' && !segmentProblem && (
-              <details className="relative">
-                <summary className="btn-secondary list-none [&::-webkit-details-marker]:hidden">Not a fit</summary>
-                <form action={markNotFitAction} className="card absolute right-0 z-10 mt-2 w-80 space-y-2 p-4 shadow-lg">
-                  <input type="hidden" name="id" value={lead.id} />
-                  <p className="text-sm font-medium">Rule {lead.company} out?</p>
-                  <label htmlFor="notfit-note" className="label">Why (optional)</label>
-                  <textarea id="notfit-note" name="note" rows={2} className="field" />
-                  <SubmitButton pendingText="Saving…">Not a fit</SubmitButton>
-                </form>
-              </details>
-            )}
-          </div>
-        )}
-      </div>
-
-      <dl className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        {items.map(([title, a, extra]) => (
-          <div key={title} className="min-w-0">
-            <dt className="text-xs text-muted">{title}</dt>
-            <dd className="mt-1 flex flex-wrap items-center gap-2">
-              <Pill a={a} />
-              {extra && <span className="text-sm font-semibold tabular-nums">{extra}</span>}
-            </dd>
-            {title !== 'Company fit' && a.detail && <dd className="mt-1 text-xs text-ink-2">{a.detail}</dd>}
-          </div>
-        ))}
-      </dl>
-
-      {decision && <p className="mt-4 text-sm leading-relaxed text-ink-2">{decision}</p>}
-      {segmentProblem && reviewable && <p className="mt-2 text-xs text-muted">Choose the segment under Company below, save, then press Reassess fit.</p>}
-      {aiReason && <p className="mt-2 text-xs text-muted">The AI&apos;s summary: {aiReason}</p>}
-
-      {lead.riskFlags.length > 0 && (
-        <ul className="mt-3 space-y-1.5">
-          {lead.riskFlags.map((r, i) => (
-            <li key={i} className="rounded-md border border-line bg-warning-soft/40 px-3 py-2 text-xs text-ink-2">
-              <span className="font-medium text-warning-ink">{r.label}:</span> “{r.evidence}” <SourceLink url={r.url} />
-              {!r.verified && <span className="text-muted"> (not found in a source)</span>}
-            </li>
-          ))}
-        </ul>
-      )}
-
-      {lead.fitEvidence.length > 0 && (
-        <details className="mt-4" open={lead.fitStatus !== 'qualified'}>
-          <summary className="cursor-pointer text-sm text-accent">Evidence for each criterion ({lead.fitEvidence.length})</summary>
-          <div className="mt-3 overflow-x-auto">
-            <table className="w-full min-w-[640px] text-sm">
-              <thead>
-                <tr className="text-left text-xs text-muted">
-                  <th className="py-2 pr-3 font-medium">Criterion</th>
-                  <th className="py-2 pr-3 font-medium">Finding</th>
-                  <th className="py-2 font-medium">Evidence</th>
-                </tr>
-              </thead>
-              <tbody>
-                {lead.fitEvidence.map((e) => (
-                  <tr key={e.id} className="border-t border-line align-top">
-                    <td className="w-[38%] py-2 pr-3">
-                      <div className="text-xs text-muted">{e.id} · {KIND_LABEL[e.kind] ?? e.kind}</div>
-                      <div className="text-ink-2">{e.criterion}</div>
-                    </td>
-                    <td className="py-2 pr-3 whitespace-nowrap"><Pill a={{ label: evidenceLabel(e), tone: evidenceTone(e) }} /></td>
-                    <td className="py-2">
-                      {e.evidence ? <p className="text-ink-2">{e.status === 'unknown' ? e.evidence : `“${e.evidence}”`}</p> : <span className="text-muted">—</span>}
-                      <div className="mt-0.5 flex flex-wrap gap-x-2">
-                        {e.url && <SourceLink url={e.url} />}
-                        {evidenceSource(e) && <span className="text-xs text-muted">{evidenceSource(e)}</span>}
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </details>
-      )}
-    </section>
-  );
-}
 
 /** Evidence lines that only say the team entered someone: not shown. */
 const TEAM_EVIDENCE = /^(added by the team|entered by the team|on the team's researched list)$/i;
@@ -299,13 +102,7 @@ function PeopleCard({ leadId, company, city, list, tierFor, mainTier }: { leadId
                     {p.isPrimary && !p.passedAt && <span className="ml-2 rounded-full bg-accent-soft px-2 py-0.5 text-xs font-medium text-accent">Main contact</span>}
                     {p.passedAt && (
                       <span className="ml-2 text-xs font-normal text-muted">
-                        {isCorporateContact(p)
-                          ? 'corporate contact, for review'
-                          : p.passedReason === 'excluded'
-                            ? 'not a contact for this site'
-                            : p.passedReason === 'unverified' || (p.passedReason === '' && p.isPrimary)
-                              ? 'not confirmed on LinkedIn yet, checked again weekly'
-                              : 'tried, no luck'}
+                        {p.passedReason === 'excluded' ? 'not a contact for this site' : 'tried, no luck'}
                       </span>
                     )}
                   </div>
@@ -385,7 +182,6 @@ function PeopleCard({ leadId, company, city, list, tierFor, mainTier }: { leadId
   );
 }
 
-// Research started from this page keeps working after the response.
 const WA_STATUS: Record<string, string> = { sending: 'Sending', sent: 'Sent', delivered: 'Delivered', read: 'Read', failed: 'Not delivered' };
 
 /**
@@ -482,8 +278,6 @@ function WhatsAppCard({
   );
 }
 
-export const maxDuration = 300;
-
 export default async function LeadPage({ params }: PageProps<'/leads/[id]'>) {
   const id = Number((await params).id);
   if (!Number.isInteger(id)) notFound();
@@ -492,13 +286,8 @@ export default async function LeadPage({ params }: PageProps<'/leads/[id]'>) {
   // A missing lead, or (for a team member) someone else's, is not found; nothing about it is touched.
   const [visible] = await db.select({ ownerId: leads.ownerId }).from(leads).where(eq(leads.id, id));
   if (!visible || (me?.role === 'bda' && visible.ownerId !== me.id)) notFound();
-  // Nobody who has left the company is shown: cleared before the page is drawn,
-  // and the best-ranked person on file is the main contact while outreach hasn't started.
-  if ((await tidyContacts(db, { leadId: id })).length) after(async () => redraftForContact(await getDb(), await liveServices(), id));
   const [lead] = await db.select().from(leads).where(eq(leads.id, id));
   if (!lead) notFound();
-  // A qualified lead missing its email or LinkedIn draft gets them written in the background.
-  if (lead.qualified && (!lead.emailBody || !lead.linkedinMessage)) after(async () => { await fillMissingDrafts(await getDb(), await liveServices(), { leadId: id }); });
   const bdas = await listBdas(db);
   const [segmentRows, timeline, found] = await Promise.all([
     db.select().from(icps),
@@ -509,23 +298,7 @@ export default async function LeadPage({ params }: PageProps<'/leads/[id]'>) {
   const icp = icpFor(lead, segmentRows);
   // Main contact first, then everyone else best first; people set aside after them, and people found
   // at the company who aren't contacts for this site last (shown with the reason, never contacted).
-  // Only people INVECK contacts: on the ICP's lists (never directors, HR, admin or IT) and based in
-  // India. People the team entered are always shown.
-  const team = found
-    .filter(
-      (p) =>
-        p.source === 'Sales team' ||
-        p.source === 'Added by the team' ||
-        (contactPriority(p.title, icp ?? undefined) < 99 && !(p.location && basedAbroad(p.location, '', p.linkedin))),
-    )
-    .sort(
-    (a, b) =>
-      Number(b.isPrimary) - Number(a.isPrimary) ||
-      Number(!!a.passedAt) - Number(!!b.passedAt) ||
-      Number(a.passedReason === 'excluded') - Number(b.passedReason === 'excluded') ||
-      Number(isCorporateContact(b)) - Number(isCorporateContact(a)) ||
-      candidateRank(a, icp ?? undefined, lead.city) - candidateRank(b, icp ?? undefined, lead.city),
-  );
+  const team = [...found].sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary) || Number(!!a.passedAt) - Number(!!b.passedAt) || a.id - b.id);
   // An inbound demo request from the website form: what the sheet said (source, answers, campaign) and its Teams meeting.
   const demo = (await inboundDetailsFor(db, [id])).get(id);
   const meeting = demo ? await latestMeeting(db, id) : null;
@@ -549,8 +322,6 @@ export default async function LeadPage({ params }: PageProps<'/leads/[id]'>) {
   const canAct = !!me && (me.role === 'admin' || lead.ownerId === me.id);
   // Signed with the owner's name, also when an administrator sends.
   const sender = (me?.role === 'admin' && lead.ownerId ? names.get(lead.ownerId) : me?.name) ?? '';
-
-  const hasDraft = !!(lead.emailSubject || lead.emailBody || lead.linkedinMessage);
 
   return (
     <>
@@ -624,15 +395,12 @@ export default async function LeadPage({ params }: PageProps<'/leads/[id]'>) {
               <SubmitButton className="btn-primary" pendingText="Restoring…">Restore lead</SubmitButton>
             </form>
           )}
-          {!['New', 'Processing', 'Contacted', 'Replied', 'Meeting Booked', 'Won', 'Deleted', ...REASSESSABLE].includes(lead.status) && (
-            <StatusButton id={id} action="requeue" label="Research again" />
-          )}
         </div>
       </div>
 
       {lead.status === 'Deleted' && (
         <div className="mb-6 rounded-lg border border-line bg-neutral-soft px-4 py-3 text-sm text-ink-2" role="status">
-          <span className="font-medium">Deleted{lead.deletedAt ? ` on ${formatDate(lead.deletedAt)}` : ''}.</span> {lead.deletedReason} Its timeline, calls and research are kept; restore it to work it again.
+          <span className="font-medium">Deleted{lead.deletedAt ? ` on ${formatDate(lead.deletedAt)}` : ''}.</span> {lead.deletedReason} Its timeline and calls are kept; restore it to work it again.
         </div>
       )}
 
@@ -658,18 +426,6 @@ export default async function LeadPage({ params }: PageProps<'/leads/[id]'>) {
             ))}
           </dl>
         </section>
-      )}
-
-      {lead.lastError && (
-        <div className="mb-6 rounded-lg border border-line bg-critical-soft px-4 py-3 text-sm text-critical-ink" role="alert">
-          <span className="font-medium">Last error:</span> {lead.lastError}
-        </div>
-      )}
-
-      {lead.status !== 'New' && lead.status !== 'Processing' && lead.status !== 'Existing Client' && (
-        <div className="mb-6">
-          <AssessmentCard lead={lead} primary={found.find((p) => p.isPrimary && !p.passedAt)} listed={team} canAct={!!me && (me.role === 'admin' || lead.ownerId === me.id)} />
-        </div>
       )}
 
       {/* Always shown, so a point of contact can be added even before anyone is found. */}
@@ -705,43 +461,6 @@ export default async function LeadPage({ params }: PageProps<'/leads/[id]'>) {
         <input type="hidden" name="id" value={id} />
 
         <div className="space-y-6 lg:col-span-3">
-          <Section
-            title="Outreach draft"
-          >
-            {!hasDraft && <p className="mb-3 text-sm text-muted">No draft yet. Drafts are written once the company is a confirmed fit, even before a contact is found.</p>}
-            <div className="space-y-3">
-              <div>
-                <div className="flex items-center justify-between">
-                  <label htmlFor="emailSubject" className="label">Email subject</label>
-                  {lead.emailSubject && <CopyButton text={lead.emailSubject} />}
-                </div>
-                <input id="emailSubject" name="emailSubject" defaultValue={lead.emailSubject} className="field" />
-              </div>
-              <div>
-                <div className="flex items-center justify-between">
-                  <label htmlFor="emailBody" className="label">Email body</label>
-                  {lead.emailBody && <CopyButton text={lead.emailBody} />}
-                </div>
-                <textarea id="emailBody" name="emailBody" defaultValue={lead.emailBody} rows={10} className="field font-[inherit] leading-relaxed" />
-              </div>
-              <div>
-                <div className="flex items-center justify-between">
-                  <label htmlFor="linkedinMessage" className="label">LinkedIn message (send by hand)</label>
-                  {lead.linkedinMessage && <CopyButton text={lead.linkedinMessage} />}
-                </div>
-                <textarea id="linkedinMessage" name="linkedinMessage" defaultValue={lead.linkedinMessage} rows={3} className="field" />
-              </div>
-            </div>
-          </Section>
-
-          <Section title="Research">
-            {lead.researchSummary ? (
-              <p className="text-sm leading-relaxed whitespace-pre-line text-ink-2">{lead.researchSummary}</p>
-            ) : (
-              <p className="text-sm text-muted">Not researched yet.</p>
-            )}
-          </Section>
-
           {lead.otherDecisionMakers && (
             <Section title="Other decision-makers & notes">
               <p className="text-sm leading-relaxed whitespace-pre-line text-ink-2">{lead.otherDecisionMakers}</p>
@@ -770,13 +489,6 @@ export default async function LeadPage({ params }: PageProps<'/leads/[id]'>) {
                   <a href={lead.contactLinkedin} target="_blank" rel="noreferrer" className="text-accent hover:underline">Open LinkedIn profile</a>
                 )}
               </div>
-              {lead.contactName && (
-                <p className="text-xs text-muted">
-                  {lead.contactCheckedAt
-                    ? `Checked on LinkedIn ${formatDate(lead.contactCheckedAt)}${lead.contactLinkedin ? '' : ': no profile found'}. Rechecked automatically every month and whenever the contact changes.`
-                    : 'Being checked on LinkedIn automatically (profile and current designation).'}
-                </p>
-              )}
             </div>
           </Section>
 
@@ -812,9 +524,6 @@ export default async function LeadPage({ params }: PageProps<'/leads/[id]'>) {
             <SubmitButton pendingText="Saving…">Save changes</SubmitButton>
             <button formAction={deleteLeadAction} className="btn-danger">Delete lead</button>
           </div>
-          <p className="text-xs text-muted">
-            A contact you enter here counts as confirmed, and a new person gets the email rewritten for them (unless you edited the draft in the same save).
-          </p>
         </div>
       </form>
 

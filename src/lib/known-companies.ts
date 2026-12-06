@@ -91,6 +91,9 @@ export async function listKnownCompanies(db: Db) {
   return rows.map((k) => ({ company: k.company, website: k.website, city: k.location }));
 }
 
+/** Why a lead from INVECK's own lead list is set aside. */
+export const OWN_LEAD_REASON = "Already in INVECK's own lead list (Leads INVECK already has, on ICPs & clients)";
+
 export function describeKnownImport(r: KnownImport): string {
   const added = `Added ${r.added} ${r.added === 1 ? 'entry' : 'entries'}`;
   return r.skipped ? `${added}; ${r.skipped} already on the list (same company and location).` : `${added}.`;

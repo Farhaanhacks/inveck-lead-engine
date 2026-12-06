@@ -1,0 +1,168 @@
+import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import type { Db } from './db';
+import { clients, icps, leads, users } from './db/schema';
+import { KnownBranches } from './branches';
+import { defaultProduct, listIcps } from './config';
+import { LOGISTICS, MANUFACTURING } from './db/seed';
+import { getHolidays } from './holidays';
+import { normSegment } from './icp-match';
+import { listKnownCompanies } from './known-companies';
+import { domainOf } from './pipeline/text';
+import { firstWorkingDay, istDay } from './tasks';
+import { readXlsx } from './xlsx';
+import { parseCsv } from './csv';
+
+/**
+ * The company sheet: the list of companies the team calls, uploaded once (an Excel or CSV file with Company, Category, Website, Location
+ * and Headcount). Every working day each associate is given the next COMPANIES_PER_DAY of them on Today; what they don't finish carries
+ * forward on their list, and what has not been given yet waits for the next working day. Nothing is searched for or found automatically.
+ */
+export const COMPANY_SHEET_SOURCE = 'Company sheet';
+export const COMPANIES_PER_DAY = 50;
+
+export type SheetCompany = { company: string; category: string; website: string; city: string; headcount: number | null };
+
+const clean = (v: string | undefined) => (v ?? '').replace(/\s+/g, ' ').trim();
+
+/** The rows of an uploaded file: an Excel workbook (.xlsx) or a CSV. */
+export function readSheetFile(name: string, bytes: Uint8Array): string[][] {
+  const isZip = bytes[0] === 0x50 && bytes[1] === 0x4b;
+  if (isZip || /\.xlsx$/i.test(name)) return readXlsx(bytes);
+  if (bytes[0] === 0xd0 && bytes[1] === 0xcf) throw new Error('That is an old Excel (.xls) file. Open it in Excel and save it as .xlsx or CSV.');
+  return parseCsv(new TextDecoder().decode(bytes));
+}
+
+/** The companies of a sheet, by its header row: Company, Category, Website, Location (the city is the part before the first comma) and Headcount. */
+export function parseCompanySheet(rows: string[][]): { companies: SheetCompany[]; error: string } {
+  const head = (rows[0] ?? []).map((h) => clean(h).toLowerCase());
+  const at = (re: RegExp) => head.findIndex((h) => re.test(h));
+  const [company, category, website, location, headcount] = [/^(company|firm|company name|name)$/, /^(category|segment|icp|type)$/, /^(website|domain|url)$/, /^(location|city)$/, /^headcount|employees/].map(at);
+  if (company < 0) return { companies: [], error: 'No "Company" column in the first row.' };
+  if (category < 0) return { companies: [], error: 'No "Category" column in the first row (Manufacturing or 3PL).' };
+  const seen = new Set<string>();
+  const companies: SheetCompany[] = [];
+  for (const r of rows.slice(1)) {
+    const name = clean(r[company]);
+    if (!name || seen.has(name.toLowerCase())) continue;
+    seen.add(name.toLowerCase());
+    const count = Number(clean(r[headcount]).replace(/,/g, ''));
+    companies.push({
+      company: name,
+      category: clean(r[category]),
+      website: domainOf(clean(r[website])),
+      city: clean(r[location]).split(',')[0].trim(),
+      headcount: Number.isFinite(count) && count > 0 ? Math.round(count) : null,
+    });
+  }
+  return { companies, error: companies.length ? '' : 'No companies found under the header row.' };
+}
+
+/** The ICP a category belongs to: 3PL (or logistics, warehousing) is the 3PL ICP, Manufacturing is Manufacturing, any other is kept as it is. */
+export function segmentFor(category: string, segments: string[]): string {
+  const c = category.toLowerCase();
+  const find = (re: RegExp, fallback: string) => segments.find((s) => re.test(s.toLowerCase())) ?? fallback;
+  if (/3pl|logistic|warehous/.test(c)) return find(/3pl|logistic/, LOGISTICS);
+  if (/manufactur/.test(c)) return find(/manufactur/, MANUFACTURING);
+  return segments.find((s) => normSegment(s) === normSegment(category)) ?? category;
+}
+
+/**
+ * Adds the companies to the pool, in the sheet's order, as leads nobody owns yet. A company that is already a lead, a client or on the
+ * team's own list is skipped (one company, one lead), so uploading the same sheet again adds nothing twice.
+ */
+export async function importCompanySheet(db: Db, companies: SheetCompany[]): Promise<{ added: number; skipped: number }> {
+  const known = new KnownBranches(
+    [...(await db.select({ company: leads.company, website: leads.website, city: leads.city }).from(leads)), ...(await listKnownCompanies(db))],
+    await db.select({ company: clients.company, website: clients.website }).from(clients),
+  );
+  const product = await defaultProduct(db);
+  const productIcps = product ? await listIcps(db, product.id) : await db.select().from(icps);
+  const segments = productIcps.map((i) => i.segment);
+  const rows: (typeof leads.$inferInsert)[] = [];
+  let skipped = 0;
+  for (const c of companies) {
+    if (known.has(c.company, c.website, c.city)) {
+      skipped++;
+      continue;
+    }
+    known.add(c.company, c.website, c.city);
+    const segment = segmentFor(c.category, segments);
+    const icp = productIcps.find((i) => normSegment(i.segment) === normSegment(segment));
+    rows.push({
+      company: c.company,
+      website: c.website,
+      city: c.city,
+      segment,
+      source: COMPANY_SHEET_SOURCE,
+      status: 'Approved',
+      qualified: true,
+      nameEvidence: 'set by the team',
+      headcount: c.headcount,
+      ...(product ? { productId: product.id, configVersion: product.configVersion } : {}),
+      ...(icp ? { icpId: icp.id } : {}),
+    });
+  }
+  for (let i = 0; i < rows.length; i += 500) await db.insert(leads).values(rows.slice(i, i + 500));
+  return { added: rows.length, skipped };
+}
+
+/** The associates who are given companies: every active team member. */
+async function team(db: Db): Promise<number[]> {
+  return (await db.select({ id: users.id }).from(users).where(and(eq(users.role, 'bda'), eq(users.active, true))).orderBy(asc(users.id))).map((u) => u.id);
+}
+
+/**
+ * On a working day (not a weekend or a holiday set in Settings), gives each associate the next companies from the pool, up to
+ * COMPANIES_PER_DAY for the day, dealt out in turn so each gets a mix of the sheet. Safe to call again: it only tops up what a person is
+ * still short of today. Returns what was given, or null on a day off.
+ */
+export async function allocateCompanies(db: Db, now = new Date()): Promise<{ day: string; given: number; left: number } | null> {
+  const day = istDay(now);
+  if (firstWorkingDay(day, await getHolidays(db)) !== day) return null;
+  const people = await team(db);
+  if (!people.length) return { day, given: 0, left: await poolLeft(db) };
+  const have = new Map(
+    (
+      await db
+        .select({ ownerId: leads.ownerId, n: sql<number>`count(*)::int` })
+        .from(leads)
+        .where(and(eq(leads.source, COMPANY_SHEET_SOURCE), eq(leads.drawnOn, day)))
+        .groupBy(leads.ownerId)
+    ).map((r) => [r.ownerId, Number(r.n)] as const),
+  );
+  const need = new Map(people.map((id) => [id, Math.max(0, COMPANIES_PER_DAY - (have.get(id) ?? 0))] as const));
+  const total = [...need.values()].reduce((a, b) => a + b, 0);
+  if (!total) return { day, given: 0, left: await poolLeft(db) };
+  const pool = await db.select({ id: leads.id }).from(leads).where(and(eq(leads.source, COMPANY_SHEET_SOURCE), isNull(leads.ownerId), eq(leads.status, 'Approved'))).orderBy(asc(leads.id)).limit(total);
+  const mine = new Map<number, number[]>(people.map((id) => [id, []]));
+  let turn = 0;
+  for (const { id } of pool) {
+    for (let tries = 0; tries < people.length; tries++) {
+      const owner = people[turn++ % people.length];
+      if (mine.get(owner)!.length < need.get(owner)!) {
+        mine.get(owner)!.push(id);
+        break;
+      }
+    }
+  }
+  let given = 0;
+  for (const [owner, ids] of mine) {
+    if (!ids.length) continue;
+    const got = await db.update(leads).set({ ownerId: owner, drawnOn: day, updatedAt: now }).where(and(inArray(leads.id, ids), isNull(leads.ownerId))).returning({ id: leads.id });
+    given += got.length;
+  }
+  return { day, given, left: await poolLeft(db) };
+}
+
+async function poolLeft(db: Db): Promise<number> {
+  const [r] = await db.select({ n: sql<number>`count(*)::int` }).from(leads).where(and(eq(leads.source, COMPANY_SHEET_SOURCE), isNull(leads.ownerId), eq(leads.status, 'Approved')));
+  return Number(r?.n ?? 0);
+}
+
+/** For Settings: how many companies the sheet brought in, how many are given out and how many are left. */
+export async function sheetStats(db: Db): Promise<{ total: number; left: number; people: number; daysLeft: number }> {
+  const [t] = await db.select({ n: sql<number>`count(*)::int` }).from(leads).where(eq(leads.source, COMPANY_SHEET_SOURCE));
+  const left = await poolLeft(db);
+  const people = (await team(db)).length;
+  return { total: Number(t?.n ?? 0), left, people, daysLeft: people ? Math.ceil(left / (people * COMPANIES_PER_DAY)) : 0 };
+}

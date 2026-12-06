@@ -43,7 +43,7 @@ export default async function BlogsLayout({ children }: { children: React.ReactN
     </>
   );
   return (
-    <AppShell initialHidden={hidden} sidebar={sidebar} showRunStatus={false}>
+    <AppShell initialHidden={hidden} sidebar={sidebar}>
       {user.mustChangePassword && (
         <div className="mb-6 rounded-lg border border-line bg-warning-soft px-4 py-3 text-sm text-warning-ink" role="status">
           You are still on the starting password. <Link href="/blogs/account" className="font-medium underline">Change it now</Link>.

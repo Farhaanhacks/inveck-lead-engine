@@ -3,7 +3,6 @@ import { PageHeader } from '@/components/page-header';
 import { adminPage } from '@/lib/access';
 import { defaultProduct, listProducts } from '@/lib/config';
 import { getDb } from '@/lib/db';
-import { AllocationTab } from './allocation-tab';
 import { FollowupsTab } from './followups-tab';
 import { IcpsTab } from './icps-tab';
 import { ProductsTab } from './products-tab';
@@ -15,14 +14,13 @@ export const dynamic = 'force-dynamic';
 
 const TABS = [
   { key: 'products', label: 'Products' },
-  { key: 'icps', label: 'ICPs & Search' },
+  { key: 'icps', label: 'ICPs' },
   { key: 'team', label: 'Team Members' },
-  { key: 'allocation', label: 'Allocation' },
   { key: 'templates', label: 'Templates' },
   { key: 'followups', label: 'Follow-up Rules' },
 ] as const;
 
-/** Configuration (administrators): products, their ICPs and search, the team, allocation, templates and follow-up rules. */
+/** Configuration (administrators): products, their ICPs, the team, templates and follow-up rules. */
 export default async function ConfigurationPage({ searchParams }: PageProps<'/configuration'>) {
   await adminPage();
   const sp = (await searchParams) as ConfigParams;
@@ -37,7 +35,7 @@ export default async function ConfigurationPage({ searchParams }: PageProps<'/co
 
   return (
     <>
-      <PageHeader title="Configuration" description="Products, ICPs and search, the team, allocation, templates and follow-up rules. Changes apply from now on: nothing already done is rewritten." />
+      <PageHeader title="Configuration" description="Products, ICPs, the team, templates and follow-up rules. Changes apply from now on: nothing already done is rewritten." />
       <nav className="mb-4 flex flex-wrap gap-1.5" aria-label="Configuration sections">
         {TABS.map((t) => (
           <Link key={t.key} href={`/configuration?tab=${t.key}${product && t.key !== 'products' && t.key !== 'team' ? `&product=${product.id}` : ''}`} aria-current={tab === t.key ? 'page' : undefined} className={`rounded-full border px-3 py-1 text-sm ${tab === t.key ? 'border-accent bg-accent-soft font-medium text-accent' : 'border-line text-ink-2 hover:bg-surface-2'}`}>
@@ -61,7 +59,6 @@ export default async function ConfigurationPage({ searchParams }: PageProps<'/co
       {tab === 'products' && <ProductsTab products={products} />}
       {tab === 'team' && <TeamTab products={products} showNew={!!notice} />}
       {tab === 'icps' && product && <IcpsTab product={product} />}
-      {tab === 'allocation' && product && <AllocationTab product={product} />}
       {tab === 'templates' && product && <TemplatesTab product={product} sp={sp} />}
       {tab === 'followups' && product && <FollowupsTab product={product} sp={sp} />}
     </>

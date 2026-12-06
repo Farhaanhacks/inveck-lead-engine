@@ -1,6 +1,9 @@
-import { and, eq, inArray, isNull } from 'drizzle-orm';
+import { and, eq, inArray, isNull, ne, or } from 'drizzle-orm';
 import type { Db } from './db';
 import { leads, settings, users } from './db/schema';
+import { ADDED_BY_HAND } from './lead-origin';
+import { IMPORTED_SOURCE } from './contact-import';
+import { COMPANY_SHEET_SOURCE } from './company-sheet';
 
 /** A team member can hand over their own leads, or take one nobody owns; only an administrator can move someone else's. */
 export function canReassign(user: { id: number; role: 'admin' | 'bda' }, lead: { ownerId: number | null }): boolean {
@@ -8,9 +11,9 @@ export function canReassign(user: { id: number; role: 'admin' | 'bda' }, lead: {
 }
 
 /**
- * Gives inbound leads without an owner to the team in turn as soon as they arrive: the first to
- * Parimal, the next to Anuradha, then Anchal, then Puja, and round again. Everything else waits in
- * the list for the morning draw (see ./draw.ts). `everything` hands out the whole list in turn instead.
+ * Gives inbound leads, and companies an administrator added or uploaded by hand, that have no owner to the
+ * team in turn as soon as they arrive. Companies from the company sheet are never dealt here: they go out
+ * 50 per person per working day (see ./company-sheet.ts). `everything` hands out the rest of the list too.
  */
 export async function assignUnowned(db: Db, opts: { everything?: boolean } = {}): Promise<number> {
   const team = await db.select({ id: users.id }).from(users).where(and(eq(users.role, 'bda'), eq(users.active, true))).orderBy(users.id);
@@ -18,7 +21,7 @@ export async function assignUnowned(db: Db, opts: { everything?: boolean } = {})
   const waiting = await db
     .select({ id: leads.id })
     .from(leads)
-    .where(and(isNull(leads.ownerId), opts.everything ? undefined : eq(leads.inbound, true)))
+    .where(and(isNull(leads.ownerId), ne(leads.source, COMPANY_SHEET_SOURCE), opts.everything ? undefined : or(eq(leads.inbound, true), eq(leads.source, ADDED_BY_HAND), eq(leads.source, IMPORTED_SOURCE))))
     .orderBy(leads.id)
     .limit(2000);
   if (!waiting.length) return 0;

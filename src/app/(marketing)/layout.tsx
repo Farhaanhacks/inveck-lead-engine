@@ -51,7 +51,7 @@ export default async function MarketingLayout({ children }: { children: React.Re
   const today = istDay();
   const due = (await dueOn(await getDb(), [addDays(today, -1), today, addDays(today, 1)])).map((p) => ({ id: p.id, title: p.title, platform: p.platform, scheduledOn: p.scheduledOn }));
   return (
-    <AppShell initialHidden={hidden} sidebar={sidebar} showRunStatus={false}>
+    <AppShell initialHidden={hidden} sidebar={sidebar}>
       {user.mustChangePassword && (
         <div className="mb-6 rounded-lg border border-line bg-warning-soft px-4 py-3 text-sm text-warning-ink" role="status">
           You are still on the starting password. <Link href="/marketing/account" className="font-medium underline">Change it now</Link>.

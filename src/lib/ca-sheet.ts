@@ -4,11 +4,52 @@ import { allocationRules, clients, icps, leads, settings, sheetFirms, users } fr
 import { logActivity } from './activity';
 import { KnownBranches } from './branches';
 import { importContactSheet, type ContactRow } from './contact-import';
-import { dealToDeficits, drawDue, shuffle } from './draw';
 import { googleCredentials, readTab } from './google-sheet';
 import { domainOf } from './pipeline/text';
 import { isCaSegment, istDay } from './tasks';
 import { cleanPhone } from './tracker';
+
+const isWeekendDay = (day: string) => [0, 6].includes(new Date(`${day}T00:00:00Z`).getUTCDay());
+/** The CA draw happens from this hour, India time. */
+const DRAW_HOUR_IST = 8;
+
+/** Fisher–Yates; `random` is replaceable so tests can pin it. */
+export function shuffle<T>(items: T[], random = Math.random): T[] {
+  const a = [...items];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+/**
+ * Deals leads one at a time round the associates who are still short, from a random start, never giving
+ * anyone more than they are short by. With too few leads, the associates end up within one lead of each other.
+ */
+export function dealToDeficits<T>(items: T[], deficits: Map<number, number>, random = Math.random): Map<number, T[]> {
+  const owners = [...deficits.keys()];
+  const hands = new Map<number, T[]>(owners.map((o) => [o, []]));
+  if (!owners.length) return hands;
+  let at = Math.floor(random() * owners.length);
+  let next = 0;
+  for (let idle = 0; next < items.length && idle < owners.length; at++) {
+    const o = owners[at % owners.length];
+    if (hands.get(o)!.length < (deficits.get(o) ?? 0)) {
+      hands.get(o)!.push(items[next++]);
+      idle = 0;
+    } else idle++;
+  }
+  return hands;
+}
+
+/** Whether the morning draw is due now: a working day, past the draw hour, and not yet done. */
+export function drawDue(now = new Date()): boolean {
+  const day = istDay(now);
+  const hourIst = new Date(now.getTime() + 5.5 * 3600 * 1000).getUTCHours();
+  return !isWeekendDay(day) && hourIst >= DRAW_HOUR_IST;
+}
+
 
 /**
  * CA firms come from one master Google Sheet (tab "Firms": Firm, Phone, Email, Services, Website, a

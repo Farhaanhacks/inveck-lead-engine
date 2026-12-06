@@ -1,27 +1,13 @@
 import Link from 'next/link';
-import { and, desc, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { getDb } from '@/lib/db';
-import { ensureResearch, requestOrigin } from '@/lib/run-driver';
-import { noteWake, wakeDailyRun } from '@/lib/sourcing/wake';
-import { leads, opportunities } from '@/lib/db/schema';
-import { RadarCard } from '@/components/radar-card';
+import { leads } from '@/lib/db/schema';
+import { COMPANY_SHEET_SOURCE, COMPANIES_PER_DAY, sheetStats } from '@/lib/company-sheet';
 import { getAnalytics, type Best } from '@/lib/analytics';
 import { Funnel, WeeklyColumns } from '@/components/charts';
 import { roundBadge } from '@/lib/follow-up-sequence';
-import { activeRun } from '@/lib/runs';
-import { getRunView, listRuns } from '@/lib/run-view';
-import { RunPanel } from '@/components/run-panel';
 import { PageHeader } from '@/components/page-header';
-import { RunButtons } from '@/components/run-buttons';
 import { adminPage } from '@/lib/access';
-import { listBdas } from '@/lib/users';
-import { getSettings } from '@/lib/settings';
-import { getHolidays } from '@/lib/holidays';
-import { morningHealth } from '@/lib/sourcing/morning';
-import { MorningCard } from '@/components/morning-card';
-
-// Runs started from this page keep working after the response (see actions.ts).
-export const maxDuration = 300;
 
 function StatTile({ label, value, note }: { label: string; value: number | string; note?: string }) {
   return (
@@ -53,69 +39,37 @@ function BestRow({ label, best }: { label: string; best: Best }) {
   );
 }
 
-export default async function Dashboard({ searchParams }: PageProps<'/'>) {
+export default async function Dashboard() {
   await adminPage();
-  const wanted = Number((await searchParams).run) || 0;
-  await ensureResearch(await requestOrigin());
-  // A scheduled Morning Sample that is due starts from here too, in case the scheduled checks are late; one that stalled carries on.
-  await noteWake(await getDb(), 'page', 'the Dashboard').catch(() => {});
-  await wakeDailyRun(await getDb(), await requestOrigin()).catch(() => null);
   const db = await getDb();
-  const team = await listBdas(db);
-  const [byStatus, analytics, [totals], topLeads, runList, running, fresh, added, [{ waiting }]] = await Promise.all([
-    db.select({ status: leads.status, n: sql<number>`count(*)::int` }).from(leads).groupBy(leads.status),
+  const [analytics, [totals], topLeads, stats] = await Promise.all([
     getAnalytics(db),
     db
       .select({
         total: sql<number>`count(*)::int`,
-        qualified: sql<number>`(count(*) filter (where qualified))::int`,
+        mine: sql<number>`(count(*) filter (where owner_id is not null))::int`,
         contacts: sql<number>`(count(*) filter (where contact_name <> ''))::int`,
         emails: sql<number>`(count(*) filter (where contact_email <> ''))::int`,
-        // Approved and nobody given them yet: what the next morning draw can hand out.
-        waitingDraw: sql<number>`(count(*) filter (where status = 'Approved' and owner_id is null))::int`,
       })
       .from(leads),
-    db.select().from(leads).where(and(eq(leads.status, 'Approved'), isNull(leads.ownerId))).orderBy(desc(leads.finalScore)).limit(6),
-    listRuns(db),
-    activeRun(db),
-    db.select().from(opportunities).where(eq(opportunities.status, 'new')).orderBy(desc(opportunities.id)).limit(6),
-    db.select().from(opportunities).where(eq(opportunities.status, 'added')).orderBy(desc(opportunities.id)).limit(3),
-    db.select({ waiting: sql<number>`count(*)::int` }).from(opportunities).where(eq(opportunities.status, 'new')),
+    db.select().from(leads).where(and(eq(leads.source, COMPANY_SHEET_SOURCE), isNull(leads.ownerId))).orderBy(leads.id).limit(6),
+    sheetStats(db),
   ]);
-  const morning = await morningHealth(db, await getSettings(db), await getHolidays(db));
-  const counts: Record<string, number> = Object.fromEntries(byStatus.map((r) => [r.status, r.n]));
-  const shownRun = wanted || running?.id || runList[0]?.id;
-  const runView = shownRun ? await getRunView(db, shownRun) : null;
-  const activity = <RunPanel key={shownRun ?? 0} runs={runList} initial={runView ? JSON.parse(JSON.stringify(runView)) : null} />;
 
   return (
     <>
-      <PageHeader title="Dashboard" description="Prospects found, researched and ready for outreach.">
-        <Link href="/sourcing" className="btn-secondary">Sourcing test</Link>
-        <RunButtons running={!!running} runId={running?.id} team={team.map((u) => ({ id: u.id, name: u.name }))} />
-      </PageHeader>
-
-      {running && <div className="mb-6">{activity}</div>}
-
+      <PageHeader title="Dashboard" description="Companies from the sheet, who has them, and how the calls and follow-ups are going." />
 
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
-        <StatTile label="Companies" value={totals.total} note={`${counts.New ?? 0} waiting for research`} />
-        <StatTile label="Qualified" value={totals.qualified} note={`${totals.contacts} decision-makers, ${totals.emails} emails`} />
-        <StatTile label="Approved, waiting for the draw" value={totals.waitingDraw} />
+        <StatTile label="Companies in the CRM" value={totals.total} note={`${totals.mine} given to the team`} />
+        <StatTile label="Points of contact" value={totals.contacts} note={`${totals.emails} with an email`} />
+        <StatTile label="Sheet companies still to give out" value={stats.left} note={`${stats.daysLeft} working days at ${COMPANIES_PER_DAY} each`} />
         <StatTile
           label="Emails sent"
           value={analytics.funnel[2].value}
           note={`${analytics.awaitingReply} awaiting reply · ${analytics.followUpsDue.length} follow-ups due`}
         />
         <StatTile label="Replied" value={analytics.funnel[3].value} note={analytics.replyRate != null ? `${analytics.replyRate}% reply rate` : 'No emails sent yet'} />
-      </div>
-
-      <div className="mt-6">
-        <MorningCard health={morning} />
-      </div>
-
-      <div className="mt-6">
-        <RadarCard fresh={fresh} added={added} total={waiting} />
       </div>
 
       <div className="mt-6 grid gap-6 lg:grid-cols-5">
@@ -159,7 +113,7 @@ export default async function Dashboard({ searchParams }: PageProps<'/'>) {
                 ))}
               </ul>
             ) : (
-              <p className="mt-2 text-sm text-muted">Nothing due. Five follow-ups, every other working day, start when a call is saved as no answer, busy or wrong number.</p>
+              <p className="mt-2 text-sm text-muted">Nothing due. Follow-ups run on the next two working days after the first reach-out.</p>
             )}
           </section>
         </div>
@@ -177,8 +131,8 @@ export default async function Dashboard({ searchParams }: PageProps<'/'>) {
 
         <section className="card overflow-hidden lg:col-span-2">
           <div className="flex items-center justify-between px-5 pt-5 pb-3">
-            <h2 className="text-sm font-semibold">Approved, waiting for the draw</h2>
-            <Link href="/leads?status=Approved" className="text-sm text-accent hover:underline">See all</Link>
+            <h2 className="text-sm font-semibold">Next in the sheet</h2>
+            <Link href="/leads" className="text-sm text-accent hover:underline">See all</Link>
           </div>
           {topLeads.length ? (
             <ul>
@@ -188,17 +142,15 @@ export default async function Dashboard({ searchParams }: PageProps<'/'>) {
                     <Link href={`/leads/${l.id}`} className="font-medium hover:underline">{l.company}</Link>
                     <span className="block truncate text-xs text-muted">{[l.contactName, l.contactTitle].filter(Boolean).join(' · ') || l.segment}</span>
                   </span>
-                  <span className="shrink-0 tabular-nums text-ink-2" title="Score out of 100">{l.finalScore ?? '—'}</span>
+                  <span className="shrink-0 text-xs text-ink-2">{l.city}</span>
                 </li>
               ))}
             </ul>
           ) : (
-            <p className="px-5 pb-5 text-sm text-muted">None waiting: every approved lead has been given out.</p>
+            <p className="px-5 pb-5 text-sm text-muted">The sheet is empty: upload a company sheet in Settings.</p>
           )}
         </section>
       </div>
-
-      {!running && <div className="mt-6">{activity}</div>}
     </>
   );
 }

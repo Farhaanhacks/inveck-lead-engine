@@ -2,12 +2,9 @@
 
 import { revalidatePath } from 'next/cache';
 import { after } from 'next/server';
-import { escalate, type Escalation } from '@/lib/escalate';
 import { hasScheduledMeeting } from '@/lib/meetings';
 import { setTeamQuota } from '@/lib/config';
 import { cleanContact, contactFields, saveContactEdit, saveContactEmail, teamEmail } from '@/lib/contact-edit';
-import { redraftForContact } from '@/lib/pipeline/redraft';
-import { liveServices } from '@/lib/run-driver';
 import { and, eq, gt, gte, inArray, isNull, lte, ne, or } from 'drizzle-orm';
 import { getDb } from '@/lib/db';
 import { attendance, leads, people, sentEmails, tasks, users, type LeadStatus, type Task, type TaskKind } from '@/lib/db/schema';
@@ -20,7 +17,7 @@ import { moveAfterOutreach, stageAfterOutreach, undoOutreachStage } from '@/lib/
 import { logActivity } from '@/lib/activity';
 import { clockIn, clockOut } from '@/lib/attendance';
 import { canReassign } from '@/lib/assign';
-import { runDailyDraw, topUpDraw } from '@/lib/draw';
+import { allocateCompanies } from '@/lib/company-sheet';
 import { runCaDraw, setCaPause } from '@/lib/ca-sheet';
 import { CALL_FEEDBACK, CLIENT_OUTCOMES, cleanDay, cleanPhone, CONTACT_FIELDS, NOT_INTERESTED, validTrackerValue, type TrackerField } from '@/lib/tracker';
 import { mayActOn } from '@/lib/access';
@@ -172,9 +169,6 @@ export async function completeTaskAction(form: FormData): Promise<TaskResult> {
   const skipped = outcome === 'skipped';
   await logActivity(db, task.leadId, task.kind === 'call' && !skipped ? 'call' : 'note', skipped ? `${task.title}: skipped` : `${what}${task.step ? ` (${task.step})` : ''}${note ? `. ${note}` : ''}`);
 
-  // The P2 flow: only when a connected call says it is the wrong person. Unanswered calls never switch the contact
-  // by themselves: the follow-up sequence runs its five rounds and the lead is then moved to Deleted.
-  let escalated: Escalation | null = null;
   if (task.kind === 'call' && ['no_answer', 'busy', 'wrong_number'].includes(outcome)) {
     // A wrong number with another one saved: call that one today (not one of the five follow-up rounds).
     if (wrong && dropped.rest) {
@@ -227,12 +221,10 @@ export async function completeTaskAction(form: FormData): Promise<TaskResult> {
       await logActivity(db, task.leadId, 'note', `Callback promised for ${callback.day}${callback.slot === 'evening' ? ' at 5 pm' : callback.slot === 'morning' ? ' at 9 am' : ''}`);
     }
   }
-  if (task.kind === 'call' && outcome === 'connected' && feedback === 'Not the right person') escalated = await escalate(db, task.leadId, 'wrong_person', now);
-  if (escalated?.switched) after(async () => redraftForContact(await getDb(), await liveServices(), task.leadId));
 
   // The pipeline follows what was logged: Contacted, a conversation, a meeting, or lost.
   const [current] = await db.select({ status: leads.status }).from(leads).where(eq(leads.id, task.leadId));
-  const target = current && !escalated?.deleted && stageAfterOutreach(current.status, task.kind, outcome, feedback);
+  const target = current && stageAfterOutreach(current.status, task.kind, outcome, feedback);
   if (target) {
     const from = await moveAfterOutreach(db, task.leadId, target, now);
     if (from) await db.update(tasks).set({ stageFrom: `${from}>${target}` }).where(eq(tasks.id, task.id));
@@ -247,7 +239,7 @@ export async function completeTaskAction(form: FormData): Promise<TaskResult> {
   // A wrong number with the Configuration box off (the default) starts no sequence and ends a running one: the lead stays a lead. With
   // the box on it is treated like no answer, by the rule below.
   else if (task.kind === 'call' && outcome === 'wrong_number' && !isQualifyingOutcome('wrong_number', (await ruleForLeadId(db, task.leadId)).outcomes)) await endSequenceAfterWrongNumber(db, task.leadId, now);
-  else if (task.kind === 'call' && isQualifyingOutcome(outcome, (await ruleForLeadId(db, task.leadId)).outcomes) && !escalated?.switched && !escalated?.deleted) await startFollowUpSequence(db, task.leadId, now);
+  else if (task.kind === 'call' && isQualifyingOutcome(outcome, (await ruleForLeadId(db, task.leadId)).outcomes)) await startFollowUpSequence(db, task.leadId, now);
   // The last round done (every step done or skipped): the lead goes to Deleted as junk.
   if (task.followUpRound > 0) await junkIfComplete(db, task.leadId, now);
   await markCompanyDay(db, task.leadId, task.ownerId);
@@ -657,8 +649,6 @@ async function saveContactFromForm(form: FormData): Promise<ContactFormState> {
       const tier = str(form, 'contactTier');
       await db.update(leads).set({ contactTier: ['P1', 'P2', 'P3'].includes(tier) ? tier : '' }).where(eq(leads.id, id));
     }
-    // Someone new gets an email written to them.
-    if (saved?.newPerson) after(async () => redraftForContact(await getDb(), await liveServices(), id));
   } catch (e) {
     console.error('[contact] save failed:', e);
     return { error: "The contact couldn't be saved. Check the details and try again." };
@@ -688,38 +678,18 @@ export async function setCaPauseAction(form: FormData) {
   for (const p of ['/team', '/today']) revalidatePath(p);
 }
 
-/** Runs today's morning draw straight away (administrators), or tops up a short one from companies added since. */
-export async function drawNowAction() {
+/** Gives out today's companies straight away (administrators), and the CA firms from their sheet. */
+export async function giveCompaniesNowAction() {
   const user = await requireUser();
   if (user.role !== 'admin') return;
   const db = await getDb();
-  if (!(await runDailyDraw(db, { force: true }))) await topUpDraw(db, { force: true });
-  // The CA firms from the Google Sheet: whatever Anchal and Puja are still short of today.
+  await allocateCompanies(db);
   try {
     await runCaDraw(db, { force: true });
   } catch (e) {
     console.error('[ca-sheet] draw failed:', e instanceof Error ? e.message : e);
   }
   for (const p of ['/team', '/today', '/tracker', '/leads']) revalidatePath(p);
-}
-
-/** An associate's own daily list for the morning draw, per segment (Team page). From the next draw (or a top-up today). */
-export async function saveDrawQuotaAction(form: FormData) {
-  const user = await requireUser();
-  if (user.role !== 'admin') return;
-  const id = Number(form.get('userId'));
-  const count = (name: string) => {
-    const n = Math.round(Number(form.get(name)));
-    return Number.isFinite(n) ? Math.min(200, Math.max(0, n)) : null;
-  };
-  const manufacturing = count('manufacturing');
-  const logistics = count('logistics');
-  if (!id || manufacturing === null || logistics === null) return;
-  const db = await getDb();
-  await db.update(users).set({ drawManufacturing: manufacturing, drawLogistics: logistics }).where(and(eq(users.id, id), eq(users.role, 'bda')));
-  // Allocation (Configuration) is what the draw reads: keep it in step.
-  await setTeamQuota(db, id, { manufacturing, logistics });
-  for (const p of ['/team', '/today', '/']) revalidatePath(p);
 }
 
 const QUICK_FIELDS = { contactPhone: 'number', contactLinkedin: 'LinkedIn', contactEmail: 'email' } as const;

@@ -6,12 +6,10 @@ import { revalidatePath } from 'next/cache';
 import { after } from 'next/server';
 import { getDb } from '@/lib/db';
 import { requireAdmin } from '@/lib/access';
-import { assignStepTemplate, deleteStepTemplate, saveAllocation, saveFollowupRule, saveIcp, saveProduct, saveSearchPrompt, saveStepTemplate, setIcpActive, setUserProducts, stepsFor } from '@/lib/config';
+import { assignStepTemplate, deleteStepTemplate, saveFollowupRule, saveIcp, saveProduct, saveStepTemplate, setIcpActive, setUserProducts, stepsFor } from '@/lib/config';
 import { createBda, setBdaActive } from '@/lib/config-team';
 import { parseOutcomes } from '@/lib/config-rules';
 import { endWrongNumberSequences } from '@/lib/follow-up-sequence';
-import { driveSourcingTest } from '@/lib/sourcing/drive';
-import { startProspectSearch } from '@/lib/sourcing/sample-run';
 
 /** Every action here is administrators only (checked on the server, whatever page sent it). */
 const str = (f: FormData, k: string) => String(f.get(k) ?? '').trim();
@@ -36,14 +34,6 @@ export async function saveProductAction(form: FormData) {
   const id = num(form, 'id') || undefined;
   const r = await saveProduct(await getDb(), { id, name: str(form, 'name'), description: raw(form, 'description'), active: form.get('active') === 'on' });
   back('products', r.ok ? r.product.id : id, r.ok ? { ok: true, notice: id ? 'Product saved.' : `${r.product.name} added.` } : r);
-}
-
-export async function saveSearchAction(form: FormData) {
-  await requireAdmin();
-  const productId = num(form, 'productId');
-  const reset = form.get('reset') === '1';
-  const r = await saveSearchPrompt(await getDb(), productId, reset ? '' : raw(form, 'searchPrompt'), raw(form, 'description'), str(form, 'searchMode') || undefined);
-  back('icps', productId, r.ok ? { ok: true, notice: reset ? 'The shared prompt is back to the built-in one.' : 'Search settings saved.' } : r);
 }
 
 export async function saveIcpAction(form: FormData) {
@@ -87,15 +77,6 @@ export async function setBdaActiveAction(form: FormData) {
   const active = form.get('active') === '1';
   const ok = await setBdaActive(await getDb(), num(form, 'userId'), active);
   back('team', undefined, ok ? { ok: true, notice: active ? 'BDA activated.' : 'BDA deactivated. Their leads and history are kept.' } : { ok: false, error: 'That BDA no longer exists.' });
-}
-
-export async function saveAllocationAction(form: FormData) {
-  await requireAdmin();
-  const productId = num(form, 'productId');
-  const counts: Record<number, number> = {};
-  for (const [k, v] of form.entries()) if (k.startsWith('count_')) counts[Number(k.slice(6))] = Number(v);
-  const r = await saveAllocation(await getDb(), productId, num(form, 'userId'), num(form, 'total'), counts);
-  back('allocation', productId, r.ok ? { ok: true, notice: 'Allocation saved. It applies from the next draw.' } : r);
 }
 
 const channelOf = (form: FormData): 'email' | 'whatsapp' => (str(form, 'channel') === 'whatsapp' ? 'whatsapp' : 'email');
@@ -147,18 +128,3 @@ export async function saveFollowupAction(form: FormData) {
   back('followups', productId, r.ok ? { ok: true, notice: `Follow-up rule saved. It applies to sequences that start from now on.${ended ? ` ${ended} open follow-up step${ended === 1 ? '' : 's'} of wrong-number leads were cancelled.` : ''}` } : r);
 }
 
-/**
- * Starts a prospect search for what the morning draw is short of, on the one capped engine the daily run uses (INVECK,
- * 26 Oct 2026: its rules and its credit limit), like Find new prospects on the dashboard.
- */
-export async function startProspectingAction(form: FormData) {
-  const user = await requireAdmin();
-  const productId = num(form, 'productId');
-  const search = await startProspectSearch(await getDb(), { wanted: null, to: '' }, user.id);
-  if (search.created) {
-    const h = await headers();
-    const origin = `${h.get('x-forwarded-proto') || 'http'}://${h.get('host')}`;
-    after(() => driveSourcingTest(search.id, origin));
-  }
-  back('icps', productId, { ok: true, notice: search.created ? `Prospect search ${search.id} started. Watch it on the Sourcing page.` : `A search is already running (${search.id}). Watch it on the Sourcing page.` });
-}

@@ -13,23 +13,14 @@ import { addDays } from '@/lib/content-meta';
 import Link from 'next/link';
 import { headers } from 'next/headers';
 import { after } from 'next/server';
-import { liveServices, requestOrigin, startRefetchIfWaiting } from '@/lib/run-driver';
-import { noteWake, wakeDailyRun } from '@/lib/sourcing/wake';
-import { searchBudgetLeft } from '@/lib/search-budget';
-import { findCaFirmLinkedin } from '@/lib/ca-linkedin';
-import { pausedToday } from '@/lib/pause';
-import { tidyContacts, verifyContacts } from '@/lib/verify-contacts';
-import { redraftForContact } from '@/lib/pipeline/redraft';
-import { and, asc, eq, inArray, ne } from 'drizzle-orm';
+import { and, asc, eq, inArray, ne, sql } from 'drizzle-orm';
 import { getDb } from '@/lib/db';
 import { icps, leads, people, users, type Lead, type Person, type Task, type WhatsappContact } from '@/lib/db/schema';
 import { contactPriority, icpFor, tierOf, type Tier } from '@/lib/tiers';
-import { candidateRank } from '@/lib/pipeline/contacts';
 import { getCurrentUser, listBdas } from '@/lib/users';
 import { assignUnowned } from '@/lib/assign';
+import { allocateCompanies, COMPANIES_PER_DAY, COMPANY_SHEET_SOURCE } from '@/lib/company-sheet';
 import { runCaDraw } from '@/lib/ca-sheet';
-import { allocationFor, quotaOf, quotaTotal, runDailyDraw, teamQuotas, topUpDraw } from '@/lib/draw';
-import { LOGISTICS, MANUFACTURING } from '@/lib/db/seed';
 import { getAttendance } from '@/lib/attendance';
 import {
   companyProgress,
@@ -42,7 +33,6 @@ import {
   CA_FALLBACK_STEP,
   caRoundsOf,
   CA_WAITING_STEP,
-  ensureLinkedinSteps,
   ensureSequences,
   isFirstContact,
   isCaSegment,
@@ -57,7 +47,6 @@ import {
 } from '@/lib/tasks';
 import { callOpener, discoveryQuestions, linkedinNote } from '@/lib/talk';
 import { formatDate, formatDateTime, formatTime } from '@/lib/dates';
-import { FIND_NEXT_STEP } from '@/lib/escalate';
 import { PageHeader } from '@/components/page-header';
 import { normSegment } from '@/lib/icp-match';
 import { AutoFilterForm } from '@/components/auto-filter-form';
@@ -240,8 +229,7 @@ function Step({
   whatsapp?: WaContext;
 }) {
   const { task, lead } = item;
-  // The P2 flow ran out of people: this row asks for the next person rather than a call.
-  const finding = task.step === FIND_NEXT_STEP;
+  const finding = false;
   // The BDA's own WhatsApp: the template for the company's segment, filled in, opened as a wa.me chat.
   const outreach = task.kind === 'whatsapp' ? whatsapp?.outreachFor(whatsappStepOf(task)) : undefined;
   // The email this step sends: the first email, or a follow-up replying to the last one sent.
@@ -341,11 +329,6 @@ function Step({
             placeholder="linkedin.com/in/…"
             type="text"
           />
-        )}
-        {task.step === FIND_NEXT_STEP && (
-          <p className="mt-2 text-xs text-warning-ink">
-            The last contact didn&apos;t work out. Someone eligible is on file: choose them under Edit point of contact, and their plan starts straight away.
-          </p>
         )}
         {task.priority && task.note && !task.note.startsWith('auto-retry:') && <div className="mt-1 text-xs text-ink-2">Note: {task.note}</div>}
         <details className={`mt-1.5 ${finding || task.step === CA_WAITING_STEP ? 'hidden' : ''}`}>
@@ -590,22 +573,12 @@ export default async function TodayPage({ searchParams }: PageProps<'/today'>) {
   // the page, and none of these need to run again for it.
   if (!fromAction) await atMostEvery('today:housekeeping', HOUSEKEEPING_EVERY, async () => {
     await bestEffort('assigning inbound leads', () => assignUnowned(db), 0);
-    await bestEffort('the morning draw', () => runDailyDraw(db), null);
-    // Leads that turned up since a short draw go to the associates still short, in the segment they were short in.
-    await bestEffort('topping up the draw', () => topUpDraw(db), null);
-    // CA firms from the Google Sheet (Anchal and Puja); new ones are researched like any other new lead.
+    // The day's companies from the company sheet, for every associate.
+    await bestEffort("giving out today's companies", () => allocateCompanies(db), null);
+    // CA firms from the Google Sheet (Anchal and Puja).
     await bestEffort('the CA firm draw', () => runCaDraw(db), null);
-    await bestEffort('restarting contact searches', () => startRefetchIfWaiting(), undefined);
-    await bestEffort('planning Today steps', () => ensureSequences(db), 0);
+        await bestEffort('planning Today steps', () => ensureSequences(db), 0);
   }, undefined);
-  // The daily Morning Sample starts from here once it is due, and carries on when it paused, as the CA draw does: anyone
-  // opening Today wakes it (at most every minute).
-  if (!fromAction) {
-    await atMostEvery('today:daily-run', 60_000, () => bestEffort('waking the daily run', async () => {
-      await noteWake(db, 'page', 'Today');
-      await wakeDailyRun(db, await requestOrigin());
-    }, undefined), undefined);
-  }
   // The inbound demo sheet (read-only): new requests become leads, and Teams meetings when the sheet gives a slot. At most
   // every five minutes (the same cadence as the scheduled sync in vercel.json), however many pages are opened.
   // (After the page is sent, so reading the sheet never makes Today wait.)
@@ -619,60 +592,13 @@ export default async function TodayPage({ searchParams }: PageProps<'/today'>) {
   const sp = await searchParams;
   const asked = Number(typeof sp.user === 'string' ? sp.user : 0);
   const viewId = me.role === 'admin' ? (team.find((b) => b.id === asked)?.id ?? team[0]?.id ?? 0) : me.id;
-  // The right person on every card before it's drawn (a plant head over someone off the lists, nobody
-  // who has left); anything not yet checked on LinkedIn is checked right after the page is sent.
-  // Like the housekeeping above: once every couple of minutes per person, not on every click.
-  const tidyNow = !fromAction && !!viewId && (await atMostEvery(`today:tidy:${viewId}`, HOUSEKEEPING_EVERY, async () => true, false));
-  const switched = tidyNow ? await bestEffort('tidying contacts', () => tidyContacts(db, { ownerId: viewId }), [] as number[]) : [];
-  // A LinkedIn request for anyone on today's list whose current contact hasn't been sent one.
-  if (viewId) await bestEffort('planning LinkedIn requests', () => ensureLinkedinSteps(db, viewId), 0);
-  // Main contacts due today that were never checked on LinkedIn are checked before the cards are drawn
-  // (a few seconds at most; whatever's left carries on after the page is sent).
-  if (tidyNow) {
-    await bestEffort(
-      "checking today's contacts on LinkedIn",
-      async () => {
-        const svc = await liveServices();
-        await Promise.race([
-          verifyContacts(db, svc, { ownerId: viewId, dueToday: true, mainOnly: true, limit: 10, budgetLeft: () => searchBudgetLeft(db, svc.settings) }),
-          new Promise((resolve) => setTimeout(resolve, 3000)),
-        ]);
-      },
-      undefined,
-    );
-    after(async () => {
-      const d = await getDb();
-      const svc = await liveServices();
-      for (const id of switched) await redraftForContact(d, svc, id);
-      await verifyContacts(d, svc, { ownerId: viewId, limit: 30, budgetLeft: () => searchBudgetLeft(d, svc.settings) });
-    });
-  }
-  // CA firms from the database have no LinkedIn page yet: it is looked up (once per firm) after the page is sent.
-  // Not on a day everything that runs on its own is paused (see lib/pause.ts).
-  if (!fromAction && viewId) {
-    after(async () => {
-      const d = await getDb();
-      if (await pausedToday(d)) return;
-      await bestEffort(
-        'finding CA firms on LinkedIn',
-        async () => {
-          const svc = await liveServices();
-          return findCaFirmLinkedin(d, svc, { ownerId: viewId, budgetLeft: () => searchBudgetLeft(d, svc.settings) });
-        },
-        0,
-      );
-    });
-  }
   const viewing = team.find((b) => b.id === viewId);
   const bda = viewing?.name ?? me.name;
   const own = me.id === viewId;
 
   const day = istDay();
   const caTeam = !!viewing && worksCaFirms(viewing.name);
-  // This person's own daily list (Team page), else the Settings numbers.
-  const drawSettings = await getSettings(db);
-  const drawQuota = (await teamQuotas(db, drawSettings)).get(viewId) ?? quotaOf(drawSettings);
-  const [items, counts, progress, caProgress, attendance, unattended, demos, upcoming, later, assigned, meetingsToday, awaitingDemo] = await Promise.all([
+  const [items, counts, progress, caProgress, attendance, unattended, demos, upcoming, later, given, meetingsToday, awaitingDemo] = await Promise.all([
     loadTodayTasks(db, viewId, day),
     dayCounts(db, viewId, day),
     // Someone who works CA firms has them counted apart from the other companies.
@@ -684,7 +610,8 @@ export default async function TodayPage({ searchParams }: PageProps<'/today'>) {
     db.select().from(leads).where(and(eq(leads.ownerId, viewId), eq(leads.status, 'Meeting Booked'), ne(leads.callFeedback, 'Demo completed'))),
     nextDue(db, viewId, day),
     laterToday(db, viewId, day),
-    allocationFor(db, viewId, day),
+    // How many companies the sheet gave this person today.
+    db.select({ n: sql<number>`count(*)::int` }).from(leads).where(and(eq(leads.ownerId, viewId), eq(leads.source, COMPANY_SHEET_SOURCE), eq(leads.drawnOn, day))).then((r) => Number(r[0]?.n ?? 0)),
     // Teams meetings on today's date only (India time).
     bestEffort('loading meetings', () => meetingsOn(db, viewId, day), []),
     bestEffort('loading inbound demo requests', () => awaitingMeeting(db, viewId), []),
@@ -804,7 +731,7 @@ export default async function TodayPage({ searchParams }: PageProps<'/today'>) {
           // Points of contact the team added always show; others only if on the ICP's lists.
           (p.source === 'Added by the team' || contactPriority(p.title, icpOf(l)) < 99),
       )
-      .sort((a, b) => Number(!!a.passedAt) - Number(!!b.passedAt) || candidateRank(a, icpOf(l), l.city) - candidateRank(b, icpOf(l), l.city));
+      .sort((a, b) => Number(!!a.passedAt) - Number(!!b.passedAt) || a.id - b.id);
   // A meeting today is shown with its time and Join button; its lead isn't listed a second time as a booked demo.
   const meetingLeadIds = new Set(meetingsToday.map((m) => m.lead.id));
   const demoRows = demos.filter((l) => !meetingLeadIds.has(l.id));
@@ -861,25 +788,14 @@ export default async function TodayPage({ searchParams }: PageProps<'/today'>) {
         ) : null}
       </section>
 
-      <p className="mb-2 text-xs text-muted">
-        Daily targets for {bda}: {quotaTotal(drawQuota)} leads assigned ({drawQuota[MANUFACTURING]} Manufacturing + {drawQuota[LOGISTICS]} 3PL &amp; Logistics), {DAILY_COMPANY_TARGET} companies completed, {DAILY_CALL_TARGET} calls attempted.
-      </p>
-      <div className={`mb-6 grid grid-cols-2 gap-4 md:grid-cols-3 ${caProgress ? 'xl:grid-cols-9' : 'xl:grid-cols-8'}`}>
-        <Counter
-          label="Leads assigned today"
-          done={assigned.total}
-          goal={quotaTotal(drawQuota)}
-          note={`${assigned.bySegment[MANUFACTURING]}/${drawQuota[MANUFACTURING]} Manufacturing + ${assigned.bySegment[LOGISTICS]}/${drawQuota[LOGISTICS]} 3PL & Logistics`}
-        />
-        <Counter label="Companies done today" done={progress.done} goal={DAILY_COMPANY_TARGET} />
+      <div className={`mb-6 grid grid-cols-2 gap-4 md:grid-cols-3 ${caProgress ? 'xl:grid-cols-7' : 'xl:grid-cols-6'}`}>
+        <Counter label="Companies given today" done={given} goal={COMPANIES_PER_DAY} />
+        <Counter label="Companies done today" done={progress.done} goal={DAILY_COMPANY_TARGET} note={progress.backlog ? `incl. ${progress.backlog} carried forward` : undefined} />
         {caProgress && <Counter label="CA reach-outs today" done={caProgress.done} goal={DAILY_CA_TARGET} note={caProgress.backlog ? `incl. ${caProgress.backlog} backlog` : undefined} />}
-        {/* The companies' own backlog: part of Companies done today (CA firms' is noted on their card). */}
-        <Counter label="Backlog cleared" done={progress.backlog} />
         <Counter label="Calls attempted" done={counts.callAttempts} goal={DAILY_CALL_TARGET} />
         <Counter label="Connected calls" done={counts.connectedCalls} />
         <Counter label="WhatsApp sent" done={counts.whatsappSent} />
         <Counter label="Emails sent" done={counts.emailsDone} />
-        <Counter label="LinkedIn requests" done={counts.linkedinSent} />
       </div>
 
       {funnel.length > 0 && (

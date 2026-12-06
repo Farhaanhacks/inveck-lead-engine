@@ -59,57 +59,6 @@ export const SCHEMA_STATEMENTS = [
     key TEXT PRIMARY KEY,
     value JSONB NOT NULL
   )`,
-  `CREATE TABLE IF NOT EXISTS runs (
-    id SERIAL PRIMARY KEY,
-    find_prospects BOOLEAN NOT NULL DEFAULT false,
-    status TEXT NOT NULL DEFAULT 'running',
-    trigger TEXT NOT NULL DEFAULT 'manual',
-    stats JSONB NOT NULL,
-    error TEXT NOT NULL DEFAULT '',
-    cancel_requested BOOLEAN NOT NULL DEFAULT false,
-    prospects_done BOOLEAN NOT NULL DEFAULT false,
-    started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    heartbeat_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    finished_at TIMESTAMPTZ
-  )`,
-  `CREATE TABLE IF NOT EXISTS run_events (
-    id SERIAL PRIMARY KEY,
-    run_id INTEGER NOT NULL,
-    lead_id INTEGER,
-    level TEXT NOT NULL DEFAULT 'info',
-    message TEXT NOT NULL,
-    at TIMESTAMPTZ NOT NULL DEFAULT now()
-  )`,
-  `CREATE INDEX IF NOT EXISTS run_events_run_idx ON run_events (run_id, id)`,
-  `CREATE TABLE IF NOT EXISTS prospect_searches (
-    id SERIAL PRIMARY KEY,
-    query TEXT NOT NULL,
-    norm_query TEXT NOT NULL DEFAULT '',
-    segment TEXT NOT NULL DEFAULT '',
-    run_id INTEGER,
-    searched_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    status TEXT NOT NULL DEFAULT 'ok',
-    results_count INTEGER NOT NULL DEFAULT 0,
-    fresh_count INTEGER NOT NULL DEFAULT 0,
-    added_count INTEGER NOT NULL DEFAULT 0,
-    error TEXT NOT NULL DEFAULT ''
-  )`,
-  `CREATE INDEX IF NOT EXISTS prospect_searches_at_idx ON prospect_searches (searched_at DESC)`,
-  `CREATE TABLE IF NOT EXISTS prospect_results (
-    id SERIAL PRIMARY KEY,
-    search_id INTEGER,
-    run_id INTEGER,
-    url TEXT NOT NULL DEFAULT '',
-    domain TEXT NOT NULL DEFAULT '',
-    title TEXT NOT NULL DEFAULT '',
-    company TEXT NOT NULL DEFAULT '',
-    norm_company TEXT NOT NULL DEFAULT '',
-    outcome TEXT NOT NULL,
-    seen_at TIMESTAMPTZ NOT NULL DEFAULT now()
-  )`,
-  `CREATE INDEX IF NOT EXISTS prospect_results_domain_idx ON prospect_results (domain)`,
-  `CREATE INDEX IF NOT EXISTS prospect_results_company_idx ON prospect_results (norm_company)`,
-  `ALTER TABLE prospect_results ADD COLUMN IF NOT EXISTS city TEXT NOT NULL DEFAULT ''`,
   // Added after the first release.
   `ALTER TABLE leads ADD COLUMN IF NOT EXISTS company_phone TEXT NOT NULL DEFAULT ''`,
   // Unconfirmed guessed emails were briefly saved; they're not trusted, so clear them.
@@ -153,22 +102,6 @@ export const SCHEMA_STATEMENTS = [
   )`,
   `CREATE INDEX IF NOT EXISTS people_lead_idx ON people (lead_id)`,
   // New facility radar.
-  `CREATE TABLE IF NOT EXISTS opportunities (
-    id SERIAL PRIMARY KEY,
-    company TEXT NOT NULL,
-    headline TEXT NOT NULL,
-    location TEXT NOT NULL DEFAULT '',
-    kind TEXT NOT NULL DEFAULT 'new_plant',
-    segment TEXT NOT NULL DEFAULT '',
-    why TEXT NOT NULL DEFAULT '',
-    url TEXT NOT NULL,
-    source TEXT NOT NULL DEFAULT '',
-    date TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'new',
-    lead_id INTEGER,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-  )`,
-  `CREATE INDEX IF NOT EXISTS opportunities_status_idx ON opportunities (status, created_at)`,
   // Team: owners, tasks and attendance.
   `ALTER TABLE leads ADD COLUMN IF NOT EXISTS owner_id INTEGER`,
   `ALTER TABLE leads ADD COLUMN IF NOT EXISTS inbound BOOLEAN NOT NULL DEFAULT false`,
@@ -323,8 +256,6 @@ export const SCHEMA_STATEMENTS = [
    ON CONFLICT (key) DO NOTHING`,
   `INSERT INTO settings (key, value) VALUES ('contactsResetV1', jsonb_build_object('at', now())) ON CONFLICT (key) DO UPDATE SET value = jsonb_build_object('at', now()) WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'freshStartV1')`,
   `INSERT INTO settings (key, value) VALUES ('freshStartV1', jsonb_build_object('at', now())) ON CONFLICT (key) DO NOTHING`,
-  `ALTER TABLE runs ADD COLUMN IF NOT EXISTS prospects_to TEXT NOT NULL DEFAULT ''`,
-  `ALTER TABLE runs ADD COLUMN IF NOT EXISTS prospects_wanted JSONB`,
   // Clear everything (asked for once, before the team starts): every lead and all that hangs off it,
   // research runs and radar finds. Logins, ICPs, settings and the current-clients list stay.
   `DELETE FROM people WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'clearAllV1')`,
@@ -332,9 +263,6 @@ export const SCHEMA_STATEMENTS = [
   `DELETE FROM company_days WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'clearAllV1')`,
   `DELETE FROM attendance WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'clearAllV1')`,
   `DELETE FROM activities WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'clearAllV1')`,
-  `DELETE FROM run_events WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'clearAllV1')`,
-  `DELETE FROM runs WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'clearAllV1')`,
-  `DELETE FROM opportunities WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'clearAllV1')`,
   `DELETE FROM leads WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'clearAllV1')`,
   `DELETE FROM settings WHERE key = 'rrNext' AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'clearAllV1')`,
   // The contacts-reset note on the Team page no longer applies (its own key must stay, so it never runs again).
@@ -461,16 +389,9 @@ export const SCHEMA_STATEMENTS = [
   `ALTER TABLE people ADD COLUMN IF NOT EXISTS email_verification TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE people ADD COLUMN IF NOT EXISTS email_provider_status TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE people ADD COLUMN IF NOT EXISTS email_retrieved_at TIMESTAMPTZ`,
-  `CREATE TABLE IF NOT EXISTS enrichment_cache (
-    key TEXT PRIMARY KEY,
-    provider TEXT NOT NULL DEFAULT '',
-    value JSONB NOT NULL,
-    fetched_at TIMESTAMPTZ NOT NULL DEFAULT now()
-  )`,
   // Emails the app had looked up itself were cleared once, when it stopped looking them up. That
   // clearing ran on every start and also erased the addresses the team saves (on Today, by import, in
   // Edit point of contact): it is gone. Emails are never looked up, so only the team's are stored.
-  `DELETE FROM enrichment_cache WHERE key LIKE 'apollo:%' OR key LIKE 'prospeo:%'`,
   `CREATE TABLE IF NOT EXISTS known_companies (
     id SERIAL PRIMARY KEY,
     company TEXT NOT NULL,
@@ -542,9 +463,6 @@ export const SCHEMA_STATEMENTS = [
   `ALTER TABLE leads ADD COLUMN IF NOT EXISTS product_id INTEGER`,
   `ALTER TABLE leads ADD COLUMN IF NOT EXISTS icp_id INTEGER`,
   `ALTER TABLE leads ADD COLUMN IF NOT EXISTS config_version INTEGER`,
-  `ALTER TABLE runs ADD COLUMN IF NOT EXISTS product_id INTEGER`,
-  `ALTER TABLE runs ADD COLUMN IF NOT EXISTS config_version INTEGER`,
-  `ALTER TABLE runs ADD COLUMN IF NOT EXISTS planner_prompt TEXT NOT NULL DEFAULT ''`,
   `CREATE TABLE IF NOT EXISTS user_products (user_id INTEGER NOT NULL, product_id INTEGER NOT NULL)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS user_products_idx ON user_products (user_id, product_id)`,
   `CREATE TABLE IF NOT EXISTS allocation_targets (user_id INTEGER NOT NULL, product_id INTEGER NOT NULL, daily_total INTEGER NOT NULL DEFAULT 0)`,
@@ -700,31 +618,7 @@ export const SCHEMA_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS whatsapp_messages_lead ON whatsapp_messages (lead_id)`,
   `CREATE INDEX IF NOT EXISTS whatsapp_messages_wa ON whatsapp_messages (wa_id)`,
   `ALTER TABLE whatsapp_contacts ADD COLUMN IF NOT EXISTS last_template_at TIMESTAMPTZ`,
-  `CREATE TABLE IF NOT EXISTS sourcing_tests (
-    id SERIAL PRIMARY KEY,
-    segment TEXT NOT NULL,
-    companies INTEGER NOT NULL DEFAULT 30,
-    status TEXT NOT NULL DEFAULT 'running',
-    progress TEXT NOT NULL DEFAULT '',
-    report JSONB,
-    error TEXT NOT NULL DEFAULT '',
-    started_by INTEGER,
-    started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    finished_at TIMESTAMPTZ
-  )`,
-  `ALTER TABLE sourcing_tests ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'companies'`,
-  `ALTER TABLE sourcing_tests ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now()`,
-  `CREATE TABLE IF NOT EXISTS candidate_companies (
-    id SERIAL PRIMARY KEY,
-    segment TEXT NOT NULL,
-    employer TEXT NOT NULL,
-    norm TEXT NOT NULL,
-    contacts JSONB NOT NULL,
-    found_at TIMESTAMPTZ NOT NULL DEFAULT now()
-  )`,
-  `CREATE UNIQUE INDEX IF NOT EXISTS candidate_companies_segment_norm ON candidate_companies (segment, norm)`,
   // People first in the scheduled run: where its prospect search got to, and each company's LinkedIn page.
-  `ALTER TABLE runs ADD COLUMN IF NOT EXISTS sourcing JSONB`,
   `ALTER TABLE leads ADD COLUMN IF NOT EXISTS company_linkedin TEXT NOT NULL DEFAULT ''`,
   // Each associate's own daily list for the morning draw (empty: the Settings numbers).
   `ALTER TABLE users ADD COLUMN IF NOT EXISTS draw_manufacturing INTEGER`,
@@ -751,11 +645,6 @@ export const SCHEMA_STATEMENTS = [
   `DELETE FROM tasks WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'clearLeadsV2')`,
   `DELETE FROM company_days WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'clearLeadsV2')`,
   `DELETE FROM activities WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'clearLeadsV2')`,
-  `DELETE FROM run_events WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'clearLeadsV2')`,
-  `DELETE FROM runs WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'clearLeadsV2')`,
-  `DELETE FROM opportunities WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'clearLeadsV2')`,
-  `DELETE FROM prospect_results WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'clearLeadsV2')`,
-  `DELETE FROM prospect_searches WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'clearLeadsV2')`,
   `DELETE FROM leads WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'clearLeadsV2')`,
   `DELETE FROM settings WHERE key = 'rrNext' AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'clearLeadsV2')`,
   `INSERT INTO settings (key, value) VALUES ('clearLeadsV2', jsonb_build_object('at', now())) ON CONFLICT (key) DO NOTHING`,
@@ -837,17 +726,11 @@ export const SCHEMA_STATEMENTS = [
   `UPDATE leads SET linkedin_outcome = 'Not Active on LinkedIn' WHERE linkedin_outcome = 'Not on LinkedIn'`,
   // A new rule starts without "wrong number" (off by default); stored rules are changed by the one-time start-up step, not here.
   `ALTER TABLE followup_rules ALTER COLUMN outcomes SET DEFAULT 'no_answer,busy'`,
-  `CREATE TABLE IF NOT EXISTS lead_feed_rows (
-    id SERIAL PRIMARY KEY,
-    row_key TEXT NOT NULL UNIQUE,
-    company TEXT NOT NULL DEFAULT '',
-    state TEXT NOT NULL DEFAULT 'skipped',
-    reason TEXT NOT NULL DEFAULT '',
-    lead_id INTEGER,
-    raw JSONB NOT NULL DEFAULT '{}'::jsonb,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-  )`,
+  `ALTER TABLE leads ADD COLUMN IF NOT EXISTS headcount INTEGER`,
+  // Follow-ups are three working days in a row (Day 1 and the two after it): stored rules for companies other than CA firms follow, once.
+  `UPDATE followup_rules SET rounds = 2, spacing_days = 1 WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'threeDayFollowUpV1')
+   AND icp_id NOT IN (SELECT id FROM icps WHERE segment ~* '\\m(ca|chartered|audit|accountant)')`,
+  `INSERT INTO settings (key, value) SELECT 'threeDayFollowUpV1', jsonb_build_object('at', now()) ON CONFLICT (key) DO NOTHING`,
   // Each extra contact at a company has its own call, mail and LinkedIn status and remarks in the Tracker.
   ...['call_status', 'call_feedback', 'call_remark', 'mail_outcome', 'linkedin_outcome', 'remark'].map((c) => `ALTER TABLE people ADD COLUMN IF NOT EXISTS ${c} TEXT NOT NULL DEFAULT ''`),
 ];

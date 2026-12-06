@@ -1,7 +1,7 @@
 import { getDb } from '@/lib/db';
 import { getCurrentUser } from '@/lib/users';
 import { assignUnowned } from '@/lib/assign';
-import { runDailyDraw } from '@/lib/draw';
+import { allocateCompanies } from '@/lib/company-sheet';
 import { ownerScope } from '@/lib/access';
 import { CALL_FEEDBACK, CALL_STATUSES, cleanDay, cleanMedium, cleanOutcome, CONTACT_CHANNELS, DATE_FILTERS, inDayRange, LINKEDIN_OUTCOMES, loadTracker, MAIL_OUTCOMES, matchesOutcome, trackerCells } from '@/lib/tracker';
 import { OutcomeFilter } from './outcome-filter';
@@ -17,7 +17,7 @@ export default async function TrackerPage({ searchParams }: PageProps<'/tracker'
   const me = (await getCurrentUser())!;
   const db = await getDb();
   await assignUnowned(db);
-  await runDailyDraw(db);
+  await allocateCompanies(db).catch(() => null);
   const sp = await searchParams;
   const q = typeof sp.q === 'string' ? sp.q.trim().toLowerCase() : '';
   // Medium and its outcome. An old link with ?feedback=… still works: it is a call outcome.

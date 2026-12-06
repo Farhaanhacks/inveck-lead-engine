@@ -4,21 +4,17 @@ import { adminPage } from '@/lib/access';
 import { PERIODS, periodDays, teamReport, type Period } from '@/lib/team-report';
 import { formatTime } from '@/lib/dates';
 import { PageHeader } from '@/components/page-header';
-import { DRAW_SEGMENTS, drawPool, getDraw, handedOut, quotaOf, quotaTotal, runDailyDraw, shortfalls, teamQuotas, teamTotal, topUpDraw } from '@/lib/draw';
-import { LOGISTICS, MANUFACTURING } from '@/lib/db/seed';
+import { allocateCompanies, COMPANIES_PER_DAY, COMPANY_SHEET_SOURCE, sheetStats } from '@/lib/company-sheet';
+import { leads } from '@/lib/db/schema';
+import { and, eq, sql } from 'drizzle-orm';
 import { istDay } from '@/lib/tasks';
 import { CA_PER_ASSOCIATE, caPausedUntil, getCaDraw, runCaDraw } from '@/lib/ca-sheet';
 import { googleCredentials } from '@/lib/google-sheet';
-import { getSettings } from '@/lib/settings';
-import { drawNowAction, saveDrawQuotaAction, setCaPauseAction } from '@/app/team-actions';
-import { refetchProgress, startRefetchIfWaiting } from '@/lib/run-driver';
+import { giveCompaniesNowAction, setCaPauseAction } from '@/app/team-actions';
 
 const hours = (m: number) => (m ? `${Math.floor(m / 60)}h ${String(Math.round(m % 60)).padStart(2, '0')}m` : '—');
 const rate = (r: number | null) => (r === null ? '—' : `${r}%`);
 const dayLabel = (d: string) => new Intl.DateTimeFormat('en-IN', { timeZone: 'UTC', weekday: 'short', day: 'numeric', month: 'short' }).format(new Date(`${d}T00:00:00Z`));
-
-// A run picked up again from here (see startRefetchIfWaiting) works in this invocation.
-export const maxDuration = 300;
 
 export default async function TeamPage({ searchParams }: PageProps<'/team'>) {
   await adminPage();
@@ -26,26 +22,18 @@ export default async function TeamPage({ searchParams }: PageProps<'/team'>) {
   const period: Period = PERIODS.some((p) => p.key === sp.period) ? (sp.period as Period) : 'today';
   const { from, to } = periodDays(period);
   const db = await getDb();
-  await runDailyDraw(db);
-  await topUpDraw(db);
+  await allocateCompanies(db).catch(() => null);
   await runCaDraw(db).catch(() => null);
   const caConfigured = !!googleCredentials();
   const caDraw = await getCaDraw(db);
   const caPause = await caPausedUntil(db);
-  await startRefetchIfWaiting();
-  const refetch = await refetchProgress();
-  const resetRecent = refetch.recent;
-  const [{ people, attendance }, draw, pool, drawSettings, hands] = await Promise.all([teamReport(db, from, to), getDraw(db), drawPool(db), getSettings(db), handedOut(db, istDay())]);
-  // Per associate: their own quota in each segment (the Settings one for anyone without their own numbers).
-  const fallback = quotaOf(drawSettings);
-  const own = await teamQuotas(db, drawSettings);
-  const quotaFor = (id: number) => own.get(id) ?? fallback;
-  const quotas = new Map(people.map((p) => [p.id, quotaFor(p.id)]));
-  const team = teamTotal(quotas);
-  const teamWanted = quotaTotal(team);
-  const teamDrawn = people.reduce((n, p) => n + (hands[String(p.id)]?.[MANUFACTURING] ?? 0) + (hands[String(p.id)]?.[LOGISTICS] ?? 0), 0);
-  const names = new Map(people.map((p) => [p.id, p.name]));
-  const shortage = shortfalls(quotas, hands);
+  const today = istDay();
+  const [{ people, attendance }, sheet, givenRows] = await Promise.all([
+    teamReport(db, from, to),
+    sheetStats(db),
+    db.select({ owner: leads.ownerId, n: sql<number>`count(*)::int` }).from(leads).where(and(eq(leads.source, COMPANY_SHEET_SOURCE), eq(leads.drawnOn, today))).groupBy(leads.ownerId),
+  ]);
+  const given = new Map(givenRows.map((r) => [r.owner, r.n]));
   const totals = people.reduce(
     (t, p) => ({ companies: t.companies + p.companiesDone, attempts: t.attempts + p.callAttempts, connected: t.connected + p.connected, meetings: t.meetings + p.meetings, won: t.won + p.won }),
     { companies: 0, attempts: 0, connected: 0, meetings: 0, won: 0 },
@@ -87,105 +75,36 @@ export default async function TeamPage({ searchParams }: PageProps<'/team'>) {
         ))}
       </div>
 
-      {(refetch.waiting > 0 || resetRecent) && (
-        <section className={`card mb-6 p-4 ${refetch.waiting ? 'border-warning-ink/40' : ''}`}>
-          <h2 className="text-sm font-semibold">Contacts reset</h2>
-          <p className="mt-1 text-sm">
-            {refetch.waiting
-              ? `All saved contacts were cleared. Finding them again with the current rules: ${refetch.waiting} ${refetch.waiting === 1 ? 'company' : 'companies'} still to go. This page updates when you reload it.`
-              : 'Done: every company has had its contacts found again from scratch with the current rules.'}
-          </p>
-          <p className="mt-1 text-xs text-muted">Fresh start: every lead starts again unassigned, with no calls, outcomes or stages; the morning draw hands them out.</p>
-        </section>
-      )}
-
       <section className="card mb-6 p-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
-            <h2 className="text-sm font-semibold">Morning draw</h2>
+            <h2 className="text-sm font-semibold">Companies from the company sheet</h2>
             <p className="text-xs text-muted">
-              Every working day at 8:00 am, each associate is handed their daily list of researched leads nobody has had yet, per segment, picked at random: the numbers in the table, set per person (anyone without their own gets {fallback[MANUFACTURING]} {MANUFACTURING} + {fallback[LOGISTICS]} {LOGISTICS} from Settings). Team-wide
-              that is {teamWanted} a day ({team[MANUFACTURING]} {MANUFACTURING} + {team[LOGISTICS]} {LOGISTICS}). A segment that runs short is never filled from the other segment or from CA firms.
+              Every working day each active associate is given {COMPANIES_PER_DAY} companies from the sheet, in order, when Today is first opened. Companies not given out carry forward to the next working day.
             </p>
           </div>
-          {(!draw || (draw.short && pool.total > 0)) && (
-            <form action={drawNowAction}>
-              <button className="btn-secondary px-3 py-1.5 text-sm">{draw ? 'Top up the shortfalls' : 'Draw today\'s leads now'}</button>
-            </form>
-          )}
+          <form action={giveCompaniesNowAction}>
+            <button className="btn-secondary px-3 py-1.5 text-sm">Give out today&apos;s companies now</button>
+          </form>
         </div>
-        <p className="mt-3 text-sm">
-          {draw ? (
-            <>
-              Team-wide today: <span className="font-medium tabular-nums">{teamDrawn}</span> of {teamWanted} handed out (first draw at {formatTime(new Date(draw.at))}).
-            </>
-          ) : (
-            'Not drawn yet today.'
-          )}{' '}
-          <span className="text-ink-2">
-            Ready for the next draw: <span className="tabular-nums">{pool.bySegment[MANUFACTURING]}</span> {MANUFACTURING}, <span className="tabular-nums">{pool.bySegment[LOGISTICS]}</span> {LOGISTICS}
-            {pool.total > 0 && pool.withContact < pool.total && ` (${pool.withContact} with a named decision-maker)`}.
-          </span>
+        <p className="mt-3 text-sm text-ink-2">
+          <span className="tabular-nums">{sheet.left}</span> of <span className="tabular-nums">{sheet.total}</span> companies still to give out, about <span className="tabular-nums">{sheet.daysLeft}</span> working days at the current team size.
         </p>
         <div className="mt-3 overflow-x-auto">
-          <table className="w-full min-w-[760px] text-sm">
+          <table className="w-full min-w-[420px] text-sm">
             <thead className="text-xs text-ink-2">
-              <tr>
-                <th className={th}>Associate</th>
-                {DRAW_SEGMENTS.map((s) => (
-                  <th key={s} className={th}>{s} today</th>
-                ))}
-                <th className={th}>Total today</th>
-                <th className={th}>Daily list</th>
-              </tr>
+              <tr><th className={th}>Associate</th><th className={th}>Given today</th></tr>
             </thead>
             <tbody className="divide-y divide-line">
-              {people.map((p) => {
-                const h = hands[String(p.id)];
-                const quota = quotaFor(p.id);
-                return (
-                  <tr key={p.id}>
-                    <td className={`${td} font-medium`}>{p.name}</td>
-                    {DRAW_SEGMENTS.map((s) => {
-                      const got = h?.[s] ?? 0;
-                      return (
-                        <td key={s} className={td}>
-                          {got} <span className="text-xs text-muted">of {quota[s]}</span>
-                          {got < quota[s] && draw && <span className="ml-1 text-xs text-warning-ink">{quota[s] - got} short</span>}
-                        </td>
-                      );
-                    })}
-                    <td className={td}>
-                      {(h?.[MANUFACTURING] ?? 0) + (h?.[LOGISTICS] ?? 0)} <span className="text-xs text-muted">of {quotaTotal(quota)}</span>
-                    </td>
-                    <td className={td}>
-                      <form action={saveDrawQuotaAction} className="flex items-center gap-1.5">
-                        <input type="hidden" name="userId" value={p.id} />
-                        <label className="sr-only" htmlFor={`m-${p.id}`}>{p.name}: {MANUFACTURING} a day</label>
-                        <input id={`m-${p.id}`} name="manufacturing" type="number" min={0} max={200} defaultValue={quota[MANUFACTURING]} className="field h-8 w-16 py-1 text-sm" />
-                        <span className="text-xs text-muted">Mfg +</span>
-                        <label className="sr-only" htmlFor={`l-${p.id}`}>{p.name}: {LOGISTICS} a day</label>
-                        <input id={`l-${p.id}`} name="logistics" type="number" min={0} max={200} defaultValue={quota[LOGISTICS]} className="field h-8 w-16 py-1 text-sm" />
-                        <span className="text-xs text-muted">3PL</span>
-                        <button className="btn-secondary px-2 py-1 text-xs">Save</button>
-                      </form>
-                    </td>
-                  </tr>
-                );
-              })}
+              {people.map((p) => (
+                <tr key={p.id}>
+                  <td className={`${td} font-medium`}>{p.name}</td>
+                  <td className={td}>{given.get(p.id) ?? 0} <span className="text-xs text-muted">of {COMPANIES_PER_DAY}</span></td>
+                </tr>
+              ))}
             </tbody>
           </table>
         </div>
-        {shortage.length > 0 && draw && (
-          <p className="mt-2 text-xs text-warning-ink">
-            Shortfall: {shortage.map((s) => `${names.get(s.owner) ?? 'Associate'} ${s.short} ${s.segment}`).join('; ')}. They are topped up as soon as more {pool.total === 0 ? 'researched leads' : 'leads'} are available the same day.
-          </p>
-        )}
-        {pool.bySegment[MANUFACTURING] < team[MANUFACTURING] || pool.bySegment[LOGISTICS] < team[LOGISTICS] ? (
-          <p className="mt-2 text-xs text-warning-ink">
-            The list is short of tomorrow&apos;s need ({team[MANUFACTURING]} {MANUFACTURING} and {team[LOGISTICS]} {LOGISTICS}). The 6 am run searches for what is short; companies added by hand count too.
-          </p>
-        ) : null}
       </section>
 
       <section className="card mb-6 p-4">

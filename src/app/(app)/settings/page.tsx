@@ -1,5 +1,5 @@
 import { getDb, databaseUrl } from '@/lib/db';
-import { apiKeys, getSettings } from '@/lib/settings';
+import { getSettings } from '@/lib/settings';
 import { PageHeader } from '@/components/page-header';
 import { SettingsForm } from './settings-form';
 import { adminPage } from '@/lib/access';
@@ -10,30 +10,22 @@ import { formatDate } from '@/lib/dates';
 import { istDay } from '@/lib/tasks';
 import { lastSyncReport, rotationView, INBOUND_SHEET_ID, INBOUND_SHEET_TAB } from '@/lib/inbound-demo';
 import { syncInboundDemosAction } from '@/app/inbound-demo-actions';
-import { syncLeadFeedAction } from '@/app/lead-feed-actions';
-import { feedConfigured, feedIcps, feedTab, instinctBrief, lastFeedReport, FEED_COLUMNS } from '@/lib/lead-feed';
-import { CopyButton } from '@/components/copy-button';
+import { CompanySheetForm } from './company-sheet-form';
+import { COMPANIES_PER_DAY, sheetStats } from '@/lib/company-sheet';
 
 export default async function SettingsPage() {
   await adminPage();
   const db = await getDb();
   const settings = await getSettings(db);
-  const keys = apiKeys();
   const url = databaseUrl();
   const holidays = [...(await getHolidays(db))].sort();
   const demoSync = await lastSyncReport(db);
-  const feed = await lastFeedReport(db);
-  const brief = instinctBrief(await feedIcps(db));
+  const stats = await sheetStats(db);
   const rotation = await rotationView(db);
   const status = [
-    { name: 'DEEPSEEK_API_KEY', ok: !!keys.deepseek, use: 'AI (DeepSeek)', needed: settings.aiProvider === 'deepseek' },
-    { name: 'ANTHROPIC_API_KEY', ok: !!keys.anthropic, use: 'AI (Claude)', needed: settings.aiProvider === 'anthropic' },
-    { name: 'SERPER_API_KEY', ok: !!keys.serper, use: 'Google search: LinkedIn profiles & prospects', needed: true },
     { name: 'GOOGLE_SERVICE_ACCOUNT_JSON', ok: !!googleCredentials(), use: 'CA firms: the service-account key (whole JSON file) that reads the master Google Sheet; read-only', needed: false },
     { name: 'INBOUND_DEMO_SHEET_ID', ok: !!process.env.INBOUND_DEMO_SHEET_ID, use: `Optional: the inbound demo sheet's ID (defaults to the website form's sheet); tab name in INBOUND_DEMO_SHEET_TAB (default Leads)`, needed: false },
     { name: 'INBOUND_SYNC_SECRET', ok: (process.env.INBOUND_SYNC_SECRET ?? '').length >= 24, use: 'Optional: a random string (24+ characters) an outside timer (cron-job.org) sends to sync the inbound demo sheet every five minutes', needed: false },
-    { name: 'JINA_API_KEY', ok: !!keys.jina, use: 'Optional: higher limits for reading JavaScript-heavy websites', needed: false },
-    { name: 'LEAD_FEED_SHEET_ID', ok: !!process.env.LEAD_FEED_SHEET_ID?.trim(), use: 'Instinct lead feed: the ID of the Google Sheet Instinct writes new companies to (tab name in LEAD_FEED_SHEET_TAB, default Leads)', needed: false },
     { name: 'APP_PASSWORD', ok: !!process.env.APP_PASSWORD, use: 'Team login', needed: true },
     { name: 'CRON_SECRET', ok: !!process.env.CRON_SECRET, use: 'Scheduled runs on Vercel', needed: !!process.env.VERCEL },
     { name: 'MICROSOFT_CLIENT_ID', ok: !!process.env.MICROSOFT_CLIENT_ID, use: "Optional: Send mail from Outlook (the Entra app's client ID)", needed: false },
@@ -49,7 +41,7 @@ export default async function SettingsPage() {
 
   return (
     <>
-      <PageHeader title="Settings" description="How the pipeline runs and what the drafts say." />
+      <PageHeader title="Settings" description="The company sheet, who sends what, and holidays." />
       <div className="grid gap-6 lg:grid-cols-3">
         <div className="lg:col-span-2">
           <SettingsForm settings={settings} />
@@ -77,32 +69,16 @@ export default async function SettingsPage() {
             </ul>
           </section>
           <section className="card p-5">
-            <h2 className="text-sm font-semibold">Instinct lead feed</h2>
+            <h2 className="text-sm font-semibold">Company sheet</h2>
             <p className="mb-3 text-xs text-muted">
-              New companies found by Instinct and enriched by Zintlr, read from a Google Sheet (tab <code>{feedTab()}</code>, shared with the service account as Editor). The app also keeps a Known tab in the sheet (every company the CRM has) for Instinct to check before it spends credits, so the service account must be an Editor. Each company with a phone number AND an email, in an ICP the app draws, becomes a lead that is dealt out by the 8 am draw. A company that is already a lead, a client or on your own list is never added again. Instinct may run every day, weekends too: the app takes in what is waiting before each working-day draw (Monday to Friday), so a weekend&apos;s leads wait in the pool and are dealt out on the working days. Sync now reads the sheet at once.
+              Upload the master list of companies (.xlsx or .csv with the columns Company, Category, Website, Location, Headcount). Every working day (Monday to Friday, not holidays) each active associate is given {COMPANIES_PER_DAY} companies from it, in sheet order, the first time Today is opened. What isn&apos;t given out waits for the next working day. Upload again at any time: companies already in the CRM are skipped.
             </p>
-            <p className="mb-2 text-xs text-ink-2">Share the sheet with this service account (Editor): <code className="select-all break-all">{googleCredentials()?.client_email ?? 'not set: add GOOGLE_SERVICE_ACCOUNT_JSON'}</code></p>
-            {!feedConfigured() && <p className="mb-2 text-xs text-warning-ink">Not set up: add <code>LEAD_FEED_SHEET_ID</code> in Vercel (and <code>LEAD_FEED_SHEET_TAB</code> if the tab isn&apos;t called Leads).</p>}
-            <form action={syncLeadFeedAction}><button className="btn-secondary">Sync now</button></form>
-            {feed ? (
-              <div className="mt-3 space-y-2 text-xs">
-                <p className="text-muted">Last sync {formatDate(new Date(feed.at))}: {feed.read} rows read, {feed.imported} new leads, {feed.duplicates} already known.</p>
-                <p className="text-muted">Known tab (what Instinct checks before spending credits): {feed.knownError ? '' : `${feed.known} companies written.`}</p>
-                {feed.knownError && <p className="text-critical-ink">{feed.knownError}</p>}
-                {feed.error && <p className="text-critical-ink">{feed.error}</p>}
-                {feed.skipped.length > 0 && (
-                  <div><div className="font-medium text-ink-2">Not usable yet ({feed.skipped.length})</div><ul className="list-disc pl-4 text-ink-2">{feed.skipped.slice(0, 30).map((b) => <li key={`${b.sheetRow}-${b.company}`}>Row {b.sheetRow}, {b.company || 'no company'}: {b.reason}</li>)}</ul></div>
-                )}
-              </div>
-            ) : (
-              <p className="mt-3 text-xs text-muted">Not synced yet.</p>
-            )}
-            <details className="mt-4">
-              <summary className="cursor-pointer text-xs font-medium text-accent">Brief to give Instinct (once)</summary>
-              <p className="mt-2 text-xs text-muted">Built from the active ICPs, so it stays in step with Configuration. Columns it must write: {FEED_COLUMNS.join(', ')}.</p>
-              <textarea readOnly rows={14} defaultValue={brief} className="field mt-2 font-mono text-xs" aria-label="Brief for Instinct" />
-              <div className="mt-2"><CopyButton text={brief} label="Copy brief" /></div>
-            </details>
+            <div className="mb-3 grid grid-cols-3 gap-2 text-center">
+              <div className="rounded-lg bg-neutral-soft p-2"><div className="text-lg font-semibold">{stats.total}</div><div className="text-[11px] text-muted">in the sheet</div></div>
+              <div className="rounded-lg bg-neutral-soft p-2"><div className="text-lg font-semibold">{stats.left}</div><div className="text-[11px] text-muted">still to give out</div></div>
+              <div className="rounded-lg bg-neutral-soft p-2"><div className="text-lg font-semibold">{stats.daysLeft}</div><div className="text-[11px] text-muted">working days left</div></div>
+            </div>
+            <CompanySheetForm />
           </section>
           <section className="card p-5">
             <h2 className="text-sm font-semibold">Inbound demo sheet</h2>
@@ -170,11 +146,8 @@ export default async function SettingsPage() {
             )}
           </section>
           <section className="card p-5 text-sm text-ink-2">
-            <h2 className="mb-2 text-sm font-semibold text-ink">Schedule & database</h2>
-            <p>Runs start automatically every weekday at 6:00 am IST (Vercel Cron), and search for new prospects on the day set here. At 8:00 am the day’s leads are drawn at random from the researched list and split evenly across the team.</p>
-            <p className="mt-2 text-xs text-muted">
-              Database: {url && !url.startsWith('memory://') && !url.startsWith('pglite://') ? 'Postgres' : 'local embedded database (development only)'}
-            </p>
+            <h2 className="mb-2 text-sm font-semibold text-ink">Database</h2>
+            <p className="text-xs text-muted">{url && !url.startsWith('memory://') && !url.startsWith('pglite://') ? 'Postgres' : 'Local embedded database (development only)'}</p>
           </section>
         </div>
       </div>

@@ -2,7 +2,6 @@ import { and, eq, isNull } from 'drizzle-orm';
 import type { Db } from './db';
 import { leads, people, tasks } from './db/schema';
 import { logActivity } from './activity';
-import { newContactNamed } from './escalate';
 
 /** contactEmail null: the form had no email field, so the saved email stays as it is. */
 export type ContactEdit = { contactName: string; contactTitle: string; contactPhone: string; contactEmail: string | null; contactLinkedin: string };
@@ -83,8 +82,8 @@ export async function saveContactEdit(db: Db, id: number, input: ContactEdit, op
     // The contact was cleared: nobody is the main contact any more.
     await db.update(people).set({ isPrimary: false }).where(eq(people.id, primary.id));
   }
-  // Someone new: their own count of unanswered calls, and a fresh plan if the lead was waiting for them.
-  if (newPerson && v.contactName) await newContactNamed(db, id);
+  // Someone new: their own count of calls starts afresh.
+  if (newPerson && v.contactName) await db.update(leads).set({ contactSince: new Date() }).where(eq(leads.id, id));
   if (changed.length) {
     await logActivity(db, id, 'contact', `Point of contact updated (${changed.map((k) => LABEL[k]).join(', ')}): ${[v.contactName, v.contactTitle, v.contactPhone, v.contactEmail].filter(Boolean).join(' · ') || 'cleared'}`);
   }

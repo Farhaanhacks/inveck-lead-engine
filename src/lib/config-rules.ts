@@ -18,7 +18,8 @@ export const MAX_SPACING = 10;
 
 export type FollowupRule = { rounds: number; spacingDays: number; outcomes: string[] };
 /** Today's behaviour for every ICP but CA: five rounds, every other working day, started by an unanswered call. */
-export const DEFAULT_FOLLOWUP: FollowupRule = { rounds: 5, spacingDays: 2, outcomes: ['no_answer', 'busy'] };
+/** Three working days in a row: Day 1, then a follow-up on each of the next two working days. */
+export const DEFAULT_FOLLOWUP: FollowupRule = { rounds: 2, spacingDays: 1, outcomes: ['no_answer', 'busy'] };
 /** CA firms: three rounds, one working day apart (after the LinkedIn request, see tasks.ts). */
 export const CA_FOLLOWUP: FollowupRule = { rounds: 3, spacingDays: 1, outcomes: ['no_answer', 'busy'] };
 

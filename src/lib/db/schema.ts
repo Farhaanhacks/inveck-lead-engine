@@ -1,5 +1,4 @@
 import { boolean, integer, jsonb, pgTable, serial, text, timestamp, uniqueIndex } from 'drizzle-orm/pg-core';
-import type { FitEvidence, FitStatus, RiskFlag } from '../pipeline/fit';
 import type { ContentPlatform, ContentStatus } from '../content-meta';
 
 // Keep in sync with the CREATE statements in ./migrate.ts.
@@ -83,6 +82,8 @@ export const leads = pgTable('leads', {
   statusBeforeDelete: text('status_before_delete').notNull().default(''),
   /** The BDA who works this lead. */
   ownerId: integer('owner_id'),
+  /** Approximate number of employees, from the company sheet; null when not known. */
+  headcount: integer('headcount'),
   /** Tracker sheet: what the last conversation came to, a free remark, and how email and LinkedIn outreach went. */
   callFeedback: text('call_feedback').notNull().default(''),
   /** Tracker "Call Status" picked by hand; empty: it follows the last call logged. */
@@ -133,16 +134,16 @@ export const leads = pgTable('leads', {
   emailProviderStatus: text('email_provider_status').notNull().default(''),
   emailRetrievedAt: timestamp('email_retrieved_at', { withTimezone: true }),
   /**
-   * The ICP fit decided from evidence (see pipeline/fit.ts): 'qualified', 'not_fit' or 'review';
+   * The ICP fit decided from evidence (an earlier automatic check, no longer run): 'qualified', 'not_fit' or 'review';
    * '' for leads researched before evidence was checked (their fitScore and fitReason still stand).
    */
-  fitStatus: text('fit_status').$type<FitStatus | ''>().notNull().default(''),
+  fitStatus: text('fit_status').$type<'qualified' | 'not_fit' | 'review' | ''>().notNull().default(''),
   /** Why: the must-have that failed or the deal-breaker that applies, what needs review, or what was met. */
   fitDecision: text('fit_decision').notNull().default(''),
   /** Every ICP criterion with its status, the quote and the source it came from. */
-  fitEvidence: jsonb('fit_evidence').$type<FitEvidence[]>().notNull().default([]),
+  fitEvidence: jsonb('fit_evidence').$type<Record<string, unknown>[]>().notNull().default([]),
   /** Commercial risks seen (insolvency, liquidation): kept apart from the fit. */
-  riskFlags: jsonb('risk_flags').$type<RiskFlag[]>().notNull().default([]),
+  riskFlags: jsonb('risk_flags').$type<{ label: string }[]>().notNull().default([]),
   /** The ICP the fit was checked against, and when. */
   assessedIcp: text('assessed_icp').notNull().default(''),
   assessedAt: timestamp('assessed_at', { withTimezone: true }),

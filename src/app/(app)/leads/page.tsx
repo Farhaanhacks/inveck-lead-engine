@@ -1,45 +1,18 @@
 import Link from 'next/link';
 import { and, eq, ilike, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { getDb } from '@/lib/db';
-import { after } from 'next/server';
-import { ensureResearch, liveServices, requestOrigin } from '@/lib/run-driver';
-import { fillMissingDrafts } from '@/lib/pipeline/redraft';
 import { icps, leads, LEAD_STATUSES, type Lead } from '@/lib/db/schema';
 import { getCurrentUser, listBdas } from '@/lib/users';
 import { assignUnowned } from '@/lib/assign';
-import { runDailyDraw } from '@/lib/draw';
+import { allocateCompanies } from '@/lib/company-sheet';
 import { PageHeader } from '@/components/page-header';
 import { AutoFilterForm } from '@/components/auto-filter-form';
 import { StatusPill } from '@/components/status-pill';
 import { bulkLeadAction } from '../../actions';
 import { nextRounds, roundBadge } from '@/lib/follow-up-sequence';
-import { fitAssessment, TONE_CLASS } from '@/lib/fit-view';
 import { pausedToday } from '@/lib/pause';
 
 const PAGE_SIZE = 100;
-
-/** The ICP fit score, the assessment, and (unless qualified) why, with any commercial risk. */
-function FitCell({ lead }: { lead: Lead }) {
-  const fit = fitAssessment(lead);
-  if (!fit) return <span className="text-muted">—</span>;
-  // The badge already says "Needs review" or "Not a fit": the line under it says why.
-  const why = fit.tone === 'good' ? '' : fit.detail.replace(/^(Needs review|Not a fit):\s*/i, '').replace(/^./, (c) => c.toUpperCase());
-  return (
-    <div className="max-w-[20rem]">
-      <div className="flex flex-wrap items-center gap-1.5">
-        <span className="text-sm font-semibold tabular-nums">{lead.fitScore != null ? `${lead.fitScore}/10` : '—'}</span>
-        <span className={`rounded-full px-2 py-0.5 text-xs font-medium whitespace-nowrap ${TONE_CLASS[fit.tone]}`}>{fit.label}</span>
-      </div>
-      {why && <p className="mt-1 line-clamp-3 text-xs text-ink-2" title={why}>{why}</p>}
-      {lead.riskFlags.length > 0 && (
-        <p className="mt-1 text-xs text-warning-ink" title="Recorded apart from the ICP fit">Risk: {lead.riskFlags.map((r) => r.label).join(', ')}</p>
-      )}
-    </div>
-  );
-}
-
-// Research started from this page keeps working after the response.
-export const maxDuration = 300;
 
 export default async function LeadsPage({ searchParams }: PageProps<'/leads'>) {
   const sp = await searchParams;
@@ -48,15 +21,9 @@ export default async function LeadsPage({ searchParams }: PageProps<'/leads'>) {
   const q = typeof sp.q === 'string' ? sp.q.trim() : '';
   const page = Math.max(1, Number(sp.page) || 1);
 
-  await ensureResearch(await requestOrigin());
   const db = await getDb();
   await assignUnowned(db);
-  await runDailyDraw(db);
-  // Qualified leads missing an email or LinkedIn draft get them written in the background (not on a paused day).
-  after(async () => {
-    const d = await getDb();
-    if (!(await pausedToday(d))) await fillMissingDrafts(d, await liveServices(), { limit: 8 });
-  });
+  await allocateCompanies(db).catch(() => null);
   const me = await getCurrentUser();
   const team = await listBdas(db);
   const names = new Map(team.map((b) => [b.id, b.name]));
@@ -168,7 +135,6 @@ export default async function LeadsPage({ searchParams }: PageProps<'/leads'>) {
                 <th className="w-10 px-4 py-2"><span className="sr-only">Select</span></th>
                 <th className="px-2 py-2 font-medium">Company</th>
                 <th className="px-2 py-2 font-medium">Status</th>
-                <th className="px-2 py-2 font-medium">ICP fit</th>
                 <th className="px-2 py-2 font-medium">Owner</th>
                 <th className="px-2 py-2 font-medium">Decision-maker</th>
                 <th className="px-4 py-2 font-medium">LinkedIn</th>
@@ -190,9 +156,6 @@ export default async function LeadsPage({ searchParams }: PageProps<'/leads'>) {
                       <div className={`mt-1 text-xs ${roundBadge(rounds.get(l.id)!).due ? 'font-medium text-warning-ink' : 'text-muted'}`}>{roundBadge(rounds.get(l.id)!).label}</div>
                     )}
                     {l.status === 'Deleted' && l.deletedReason && <div className="mt-1 max-w-[16rem] text-xs text-muted">{l.deletedReason}</div>}
-                  </td>
-                  <td className="px-2 py-3">
-                    <FitCell lead={l} />
                   </td>
                   <td className="px-2 py-3 text-ink-2">
                     {l.ownerId ? names.get(l.ownerId) ?? '' : <span className="text-muted">—</span>}

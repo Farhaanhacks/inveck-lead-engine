@@ -1,9 +1,8 @@
-import { and, eq, exists, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, notExists, notInArray, or, sql } from 'drizzle-orm';
+import { and, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, notExists, notInArray, or, sql } from 'drizzle-orm';
 import type { Db } from './db';
 import { getHolidays } from './holidays';
 import { LI_NEGATIVE } from './linkedin-outcomes';
-import { icpFor } from './tiers';
-import { activities, companyDays, icps, leads, people, tasks, type Lead, type Task, type TaskKind } from './db/schema';
+import { activities, companyDays, leads, tasks, type Lead, type Task, type TaskKind } from './db/schema';
 
 export const DAILY_LINKEDIN_LIMIT = 50;
 /** The step that asks the team for a person to contact (nobody confirmed at the company's site yet). */
@@ -69,10 +68,8 @@ export function addWorkingDays(day: string, n: number, holidays: Holidays = NO_H
 export type PlannedTask = { kind: TaskKind; step: string; title: string; dueDate: string; slot: 'morning' | 'day' | 'evening'; caRound?: number };
 
 /**
- * The first-contact plan: Day 1 only, a call, a WhatsApp, an email and a LinkedIn connection request.
- * The follow-up rounds are not planned here: they start only when a call is saved as no answer, busy
- * or wrong number (see follow-up-sequence.ts). Every step is planned even without a number or address,
- * so the row shows what is missing.
+ * The first-contact plan: Day 1, a call, a WhatsApp and an email. The two follow-up days after it are planned with it (see
+ * ensureSequences and follow-up-sequence.ts). Every step is planned even without a number or address, so the row shows what is missing.
  */
 export function planSequence(startDay: string, holidays: Holidays = NO_HOLIDAYS): PlannedTask[] {
   const dueDate = firstWorkingDay(startDay, holidays);
@@ -81,7 +78,6 @@ export function planSequence(startDay: string, holidays: Holidays = NO_HOLIDAYS)
     { kind: 'call', step, title: `${step}: call`, dueDate, slot: 'day' },
     { kind: 'whatsapp', step, title: `${step}: WhatsApp`, dueDate, slot: 'day' },
     { kind: 'email', step, title: `${step}: email`, dueDate, slot: 'day' },
-    { kind: 'linkedin', step, title: 'Send the LinkedIn connection request', dueDate, slot: 'day' },
   ];
 }
 
@@ -147,100 +143,45 @@ const SHOWN_ON_TODAY = or(eq(tasks.priority, true), and(notInArray(leads.status,
 
 /**
  * Puts every owned lead on its owner's Today list. Safe to call repeatedly.
- * - A lead with a decision-maker and no plan yet gets the P1 sequence (first call, WhatsApp, email and
- *   LinkedIn request on the next working day). So does one whose only open step was finding someone,
- *   now that someone is named (that step is closed).
- * - An approved lead with nobody named and nothing planned gets a step to find someone, or goes to
- *   Deleted when no P1 or P2 is on file (a CA firm, worked from the firm's own details, never).
+ * - A lead with an owner and no plan yet gets its first contact on the next working day (a call, a WhatsApp and an email, Day 1) and
+ *   the two days after it (Follow-up 1 and 2): three working days in a row, then it is done. The contact need not be known yet: whoever
+ *   works the company adds the person, the number and the email from Today. CA firms have their own flow.
  */
 export async function ensureSequences(db: Db, today = istDay()): Promise<number> {
-  // A lead waiting on "Find the next person" starts afresh only once its point of contact has changed since that step
-  // was set (29 Oct 2026; before, any named contact did, so the person just ruled out came back as a fresh lead). CA
-  // firms as before.
-  const openFind = db
-    .select({ one: sql`1` })
-    .from(tasks)
-    .where(and(eq(tasks.leadId, leads.id), isNull(tasks.doneAt), eq(tasks.step, FIND_NEXT_STEP), or(caFirmSql, gt(leads.contactSince, tasks.createdAt))));
-  const openOther = db
-    .select({ one: sql`1` })
-    .from(tasks)
-    .where(and(eq(tasks.leadId, leads.id), isNull(tasks.doneAt), ne(tasks.step, FIND_NEXT_STEP)));
   const waiting = await db
-    .select({ id: leads.id, ownerId: leads.ownerId, segment: leads.segment })
+    .select({ id: leads.id, ownerId: leads.ownerId, segment: leads.segment, productId: leads.productId, icpId: leads.icpId })
     .from(leads)
     .where(
       and(
         isNotNull(leads.ownerId),
         ne(leads.linkedinOutcome, LI_NEGATIVE),
         inArray(leads.status, [...WORKING_STATUSES]),
-        // A CA firm from the database has no person named, only the firm's own phone or email: that is its contact.
-        or(ne(leads.contactName, ''), and(caFirmSql, or(ne(leads.contactPhone, ''), ne(leads.contactEmail, '')))),
-        or(notExists(db.select({ one: sql`1` }).from(tasks).where(eq(tasks.leadId, leads.id))), and(exists(openFind), notExists(openOther))),
+        // A CA firm is planned once it has someone or something to contact (its own number or email).
+        or(notCaFirmSql, ne(leads.contactName, ''), ne(leads.contactPhone, ''), ne(leads.contactEmail, '')),
+        notExists(db.select({ one: sql`1` }).from(tasks).where(eq(tasks.leadId, leads.id))),
       ),
     )
     .limit(500);
-  if (waiting.length) {
-    await db
-      .update(tasks)
-      .set({ doneAt: new Date(), outcome: 'closed' })
-      .where(and(inArray(tasks.leadId, waiting.map((l) => l.id)), isNull(tasks.doneAt), eq(tasks.step, FIND_NEXT_STEP)));
-  }
-  const holidays = waiting.length ? await getHolidays(db) : undefined;
-  const rows = waiting.flatMap((l) => (isCaSegment(l.segment) ? planCaSequence(today) : planSequence(today, holidays)).map((t) => ({ ...t, leadId: l.id, ownerId: l.ownerId! })));
-  for (let i = 0; i < rows.length; i += 500) await db.insert(tasks).values(rows.slice(i, i + 500));
-
-  const finding = await db
-    .select({ id: leads.id, ownerId: leads.ownerId, contactName: leads.contactName, city: leads.city })
-    .from(leads)
-    .where(
-      and(
-        isNotNull(leads.ownerId),
-        ne(leads.linkedinOutcome, LI_NEGATIVE),
-        eq(leads.status, 'Approved'),
-        eq(leads.contactName, ''),
-        sql`NOT (${caFirmSql})`,
-        notExists(db.select({ one: sql`1` }).from(tasks).where(and(eq(tasks.leadId, leads.id), isNull(tasks.doneAt)))),
-        // "Skip for today" on this step means not today: it comes back tomorrow, not straight away.
-        notExists(
-          db
-            .select({ one: sql`1` })
-            .from(tasks)
-            .where(and(eq(tasks.leadId, leads.id), eq(tasks.step, FIND_NEXT_STEP), eq(tasks.outcome, 'skipped'), gte(tasks.doneAt, istDayBounds(today).start))),
-        ),
-      ),
-    )
-    .limit(500);
-  const due = firstWorkingDay(today);
-  // Nobody named and no P1 or P2 on file: nothing for the associate to find, so the lead goes to Deleted (restorable;
-  // one a person restored stays). With one on file, the step says to choose them.
-  const { eligibleContact, NO_CONTACT_REASON, wasRestored } = await import('./escalate');
-  const { softDeleteLead } = await import('./follow-up-sequence');
-  const icpRows = finding.length ? await db.select().from(icps) : [];
-  const peopleRows = finding.length ? await db.select().from(people).where(inArray(people.leadId, finding.map((l) => l.id))) : [];
-  const chosen = new Map<number, string>();
-  const keep: typeof finding = [];
-  for (const l of finding) {
-    const lead = (await db.select().from(leads).where(eq(leads.id, l.id)))[0];
-    const others = peopleRows.filter((p) => p.leadId === l.id && !p.isPrimary && p.name.trim() && p.name.toLowerCase() !== l.contactName.toLowerCase());
-    const eligible = lead ? eligibleContact(others, icpFor(lead, icpRows), lead.city) : null;
-    if (eligible) chosen.set(l.id, `Choose the next contact: ${eligible.person.name} (${eligible.tier}) is on file`);
-    else if (!l.contactName && lead && !(await wasRestored(db, l.id))) {
-      await softDeleteLead(db, l.id, NO_CONTACT_REASON);
+  if (!waiting.length) return 0;
+  const holidays = await getHolidays(db);
+  const { followUpPlan, ruleForLead } = await import('./follow-up-sequence');
+  const rules = new Map<string, Awaited<ReturnType<typeof ruleForLead>>>();
+  const rows: (typeof tasks.$inferInsert)[] = [];
+  const started: number[] = [];
+  for (const l of waiting) {
+    if (isCaSegment(l.segment)) {
+      rows.push(...planCaSequence(today).map((t) => ({ ...t, leadId: l.id, ownerId: l.ownerId! })));
       continue;
     }
-    keep.push(l);
+    const key = `${l.productId}:${l.icpId}:${l.segment}`;
+    if (!rules.has(key)) rules.set(key, await ruleForLead(db, l));
+    const day1 = firstWorkingDay(today, holidays);
+    rows.push(...[...planSequence(today, holidays), ...followUpPlan(day1, holidays, 1, rules.get(key))].map((t) => ({ ...t, leadId: l.id, ownerId: l.ownerId! })));
+    started.push(l.id);
   }
-  const find = keep.map((l) => ({
-    leadId: l.id,
-    ownerId: l.ownerId!,
-    kind: 'call' as const,
-    step: FIND_NEXT_STEP,
-    title: chosen.get(l.id) ?? 'Find the person to contact (plant head, else a P2 process owner)',
-    dueDate: due,
-    slot: 'day' as const,
-  }));
-  for (let i = 0; i < find.length; i += 500) await db.insert(tasks).values(find.slice(i, i + 500));
-  return waiting.length + keep.length;
+  for (let i = 0; i < rows.length; i += 500) await db.insert(tasks).values(rows.slice(i, i + 500));
+  for (let i = 0; i < started.length; i += 500) await db.update(leads).set({ followUpStartedOn: firstWorkingDay(today, holidays) }).where(inArray(leads.id, started.slice(i, i + 500)));
+  return waiting.length;
 }
 
 /**

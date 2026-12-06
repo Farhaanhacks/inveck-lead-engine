@@ -12,12 +12,10 @@ import { loadProfilePdf } from '@/lib/mail/profile-pdf';
 import { emailedAlready, emailStepOf, lastSentTo, leadAddresses, planEmail, sentByLead } from '@/lib/mail/plan';
 import { sanitizeEmailHtml } from '@/lib/mail/sanitize';
 import { htmlToText } from '@/lib/rich-text';
-import { draftFollowUp } from '@/lib/pipeline/follow-ups';
 import { ruleForLead } from '@/lib/follow-up-sequence';
 import { defaultProduct, loadTemplateSets } from '@/lib/config';
 import { errorMessage } from '@/lib/pipeline/text';
 import { formatDateTime } from '@/lib/dates';
-import { liveServices } from '@/lib/run-driver';
 import { completeTaskAction } from './team-actions';
 
 /** How long a send Microsoft never confirmed blocks another try. */
@@ -132,20 +130,6 @@ export async function sendEmailAction(_prev: SendMailState, form: FormData): Pro
   done.set('outcome', 'done');
   await completeTaskAction(done);
   return { error: '', sent: true };
-}
-
-/** "Write it for me" on a follow-up: the AI writes the follow-up from the email already sent. */
-export async function writeFollowUpForTaskAction(form: FormData) {
-  const user = await requireUser();
-  const db = await getDb();
-  const [task] = await db.select().from(tasks).where(and(eq(tasks.id, Number(str(form, 'id'))), eq(tasks.kind, 'email')));
-  if (!task || task.doneAt || task.ownerId !== user.id) return;
-  const [lead] = await db.select().from(leads).where(eq(leads.id, task.leadId));
-  if (!lead) return;
-  const r = await draftFollowUp(db, await liveServices(), lead);
-  if (!r.ok) await logActivity(db, lead.id, 'error', `Couldn't write the follow-up: ${r.error}`);
-  revalidatePath('/today');
-  revalidatePath(`/leads/${lead.id}`);
 }
 
 /** Disconnects the person's Outlook: nothing is sent from it until they connect it again. */

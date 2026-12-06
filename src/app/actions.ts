@@ -4,18 +4,14 @@ import { after } from 'next/server';
 import { cookies, headers } from 'next/headers';
 import { redirect } from 'next/navigation';
 import { revalidatePath } from 'next/cache';
-import { and, eq, inArray, isNull } from 'drizzle-orm';
+import { eq, inArray } from 'drizzle-orm';
 import { getDb } from '@/lib/db';
-import { activities, clients, icps, knownCompanies as ownLeadList, leads, opportunities, people, tasks, PIPELINE_STAGES, runs, type LeadStatus, type PipelineStage, whatsappContacts } from '@/lib/db/schema';
-import { addOpportunityAsLead, scanRadar } from '@/lib/pipeline/radar';
+import { activities, clients, icps, knownCompanies as ownLeadList, leads, people, tasks, PIPELINE_STAGES, type LeadStatus, type PipelineStage, whatsappContacts } from '@/lib/db/schema';
 import { applyStage } from '@/lib/stages';
 import { makePrimary } from '@/lib/people';
 import { logActivity } from '@/lib/activity';
-import { draftFollowUp } from '@/lib/pipeline/follow-ups';
-import { junkIfComplete, nextEmailRound, rescheduleFollowUps, restoreLead } from '@/lib/follow-up-sequence';
+import { rescheduleFollowUps, restoreLead } from '@/lib/follow-up-sequence';
 import { getHolidays, saveHolidays, validDay } from '@/lib/holidays';
-import { markCompanyDay } from '@/lib/tasks';
-import { findSignals } from '@/lib/pipeline/signals';
 import { appPassword, createSession, SESSION_COOKIE, SESSION_MAX_AGE } from '@/lib/auth';
 import { assignUnowned } from '@/lib/assign';
 import { recordPresence } from '@/lib/attendance';
@@ -24,24 +20,15 @@ import { importContactSheet, parseContactSheet } from '@/lib/contact-import';
 import { ADDED_BY_HAND } from '@/lib/lead-origin';
 import { cleanPhone } from '@/lib/tracker';
 import { mayActOn, ownedIds, requireAdmin } from '@/lib/access';
-import { driveRun, liveServices } from '@/lib/run-driver';
-import { driveSourcingTest } from '@/lib/sourcing/drive';
-import { startProspectSearch } from '@/lib/sourcing/sample-run';
 import { KnownBranches } from '@/lib/branches';
-import { escalate, newContactNamed } from '@/lib/escalate';
 import { stampNewLead } from '@/lib/config';
-import { redraftForContact } from '@/lib/pipeline/redraft';
-import { startRun } from '@/lib/runs';
-import { DEFAULT_MODELS, getSettings, saveSettings, settingsSchema } from '@/lib/settings';
+import { getSettings, saveSettings, settingsSchema } from '@/lib/settings';
 import { domainOf } from '@/lib/pipeline/text';
 import { CLIENT_FIELDS, describeImport, importClients, markClientLeads, rowsToClients, type ClientField } from '@/lib/clients';
 import { parseCsv } from '@/lib/csv';
-import { describeKnownImport, importKnownCompanies, setAsideOwnLeads } from '@/lib/known-companies';
-import { OWN_LEAD_REASON } from '@/lib/pipeline/process-lead';
+import { describeKnownImport, importKnownCompanies, OWN_LEAD_REASON, setAsideOwnLeads } from '@/lib/known-companies';
 import { canonicalSegment, normSegment } from '@/lib/icp-match';
-import { confirmFit, markNotFit, reassessLeads, recordAssessments } from '@/lib/reassess';
 import { cleanContact, contactFields, saveContactEdit } from '@/lib/contact-edit';
-import { LOGISTICS, MANUFACTURING } from '@/lib/db/seed';
 
 const str = (f: FormData, k: string) => String(f.get(k) ?? '').trim();
 
@@ -90,59 +77,6 @@ export async function login(_prev: { error: string } | undefined, form: FormData
 export async function logout() {
   (await cookies()).delete(SESSION_COOKIE);
   redirect('/login');
-}
-
-// ─── Runs ─────────────────────────────────────────────────────────────────
-
-/**
- * Researches new companies right away: starts a run in the background (or lets the one
- * already running pick them up). Nobody has to press a button for it.
- */
-async function researchNow() {
-  const db = await getDb();
-  const { run, created } = await startRun(db, { findProspects: false, trigger: 'auto' });
-  if (created) {
-    const h = await headers();
-    const origin = `${h.get('x-forwarded-proto') || 'http'}://${h.get('host')}`;
-    after(() => driveRun(run.id, origin));
-  }
-}
-
-export async function startRunAction(form: FormData) {
-  const user = await requireAdmin();
-  const db = await getDb();
-  // Who gets what the search finds: the morning draw (''), the whole team now ('team') or one person (their id).
-  const to = str(form, 'prospectsTo');
-  const prospectsTo = to === 'team' || /^\d+$/.test(to) ? to : '';
-  // How many leads in each segment (none filled in: what the morning draw is short of).
-  const count = (name: string) => Math.min(200, Math.max(0, Math.floor(Number(str(form, name)) || 0)));
-  const asked = { [MANUFACTURING]: count('manufacturing'), [LOGISTICS]: count('logistics') };
-  const prospectsWanted = asked[MANUFACTURING] || asked[LOGISTICS] ? asked : null;
-  // Finding new prospects runs on the one capped engine, as the daily run does (INVECK, 26 Oct 2026): its rules and its
-  // credit limit. It's watched on the Sourcing page; what it approves goes into the pipeline, to whoever was chosen.
-  if (str(form, 'findProspects') === 'yes') {
-    const search = await startProspectSearch(db, { wanted: prospectsWanted, to: prospectsTo }, user.id);
-    if (search.created) {
-      const h = await headers();
-      const origin = `${h.get('x-forwarded-proto') || 'http'}://${h.get('host')}`;
-      after(() => driveSourcingTest(search.id, origin));
-    }
-    redirect(`/sourcing?sample=${search.id}#morning`);
-  }
-  const { run, created } = await startRun(db, { findProspects: false, trigger: 'manual', prospectsTo, prospectsWanted });
-  if (created) {
-    const h = await headers();
-    const origin = `${h.get('x-forwarded-proto') || 'http'}://${h.get('host')}`;
-    after(() => driveRun(run.id, origin));
-  }
-  redirect(`/?run=${run.id}#activity`);
-}
-
-export async function stopRunAction(form: FormData) {
-  await requireAdmin();
-  const db = await getDb();
-  await db.update(runs).set({ cancelRequested: true }).where(eq(runs.id, Number(str(form, 'id'))));
-  revalidatePath('/');
 }
 
 // ─── Leads ────────────────────────────────────────────────────────────────
@@ -199,19 +133,19 @@ export async function addLeadAction(_prev: { message: string; ok: boolean } | un
     contactLinkedin: str(form, 'contactLinkedin'),
     // P1, P2 or P3 when the team chose one; else worked out from the title.
     contactTier: chosenTier(str(form, 'contactTier')),
+    // Entered by hand: ready to work from the next visit to Today.
+    status: 'Approved',
+    qualified: true,
   }).returning({ id: leads.id });
   await stampNewLead(db, row.id);
   await logActivity(db, row.id, 'added', inbound ? 'Inbound lead' : 'Added by hand');
   await assignUnowned(db);
   revalidatePath('/leads');
   revalidatePath('/');
-  await researchNow();
-  const later = !inbound && me?.role !== 'bda';
+  revalidatePath('/today');
   return {
     ok: true,
-    message: later
-      ? `Added ${company} to the list. Researching it now; it goes to someone in a morning draw.`
-      : `Added ${company}. Researching it now; its calls, WhatsApp and email show on Today when it's ready.`,
+    message: !me || me.role === 'bda' || inbound ? `Added ${company}. Its calls, WhatsApp and email show on Today.` : `Added ${company} to the list.`,
   };
 }
 
@@ -238,7 +172,7 @@ export async function addLeadsBulkAction(_prev: { message: string; ok: boolean }
       continue;
     }
     known.add(company, domain, city);
-    toAdd.push({ company, website: domain, city, segment: await matchSegment(segment || fallbackSegment), source: inbound ? 'Inbound lead' : ADDED_BY_HAND, inbound, ownerId });
+    toAdd.push({ company, website: domain, city, segment: await matchSegment(segment || fallbackSegment), source: inbound ? 'Inbound lead' : ADDED_BY_HAND, inbound, ownerId, status: 'Approved', qualified: true });
   }
   const db = await getDb();
   const names = (await db.select({ segment: icps.segment, active: icps.active }).from(icps)).filter((i) => i.active).map((i) => normSegment(i.segment));
@@ -247,17 +181,15 @@ export async function addLeadsBulkAction(_prev: { message: string; ok: boolean }
     const rows = await db.insert(leads).values(toAdd).returning({ id: leads.id });
     for (const r of rows) await logActivity(db, r.id, 'added', inbound ? 'Inbound lead (bulk)' : 'Added by hand (bulk)');
     await assignUnowned(db);
-    await researchNow();
   }
   revalidatePath('/leads');
+  revalidatePath('/today');
   revalidatePath('/');
   return {
     ok: toAdd.length > 0,
     message:
-      `Added ${toAdd.length} ${toAdd.length === 1 ? 'company' : 'companies'}${skipped ? `, skipped ${skipped} already a lead or a client` : ''}.${toAdd.length ? ' Researching now; progress is on the dashboard.' : ''}` +
-      (unmatched.length && toAdd.length
-        ? ` Segment ${unmatched.map((s) => `"${s || 'none'}"`).join(', ')} matches no active ICP: those companies are Disqualified until a segment is chosen (choose one, then Reassess fit).`
-        : ''),
+      `Added ${toAdd.length} ${toAdd.length === 1 ? 'company' : 'companies'}${skipped ? `, skipped ${skipped} already a lead or a client` : ''}.` +
+      (unmatched.length && toAdd.length ? ` Segment ${unmatched.map((s) => `"${s || 'none'}"`).join(', ')} matches no active ICP: choose one on each company's page.` : ''),
   };
 }
 
@@ -290,15 +222,12 @@ export async function importContactSheetAction(_prev: { message: string; ok: boo
   const skipped: string[] = [];
   for (const row of parsed.rows) {
     const ownerId = one ? (team.some((b) => b.id === one) || one === me.id ? one : null) : assign === 'split' && team.length ? team[turn % team.length].id : null;
-    const r = await importContactSheet(db, [row], { segment, ownerId, known, by: me.name });
+    const r = await importContactSheet(db, [row], { segment, ownerId, known, by: me.name, status: 'Approved', qualified: true });
     added += r.added;
     skipped.push(...r.skipped);
     if (r.added) turn++;
   }
-  if (added) {
-    await researchNow();
-    revalidatePath('/today');
-  }
+  if (added) revalidatePath('/today');
   revalidatePath('/leads');
   revalidatePath('/tracker');
   revalidatePath('/');
@@ -308,7 +237,7 @@ export async function importContactSheetAction(_prev: { message: string; ok: boo
     message:
       `Added ${added} ${added === 1 ? 'company' : 'companies'} with their points of contact, ${who}.` +
       (skipped.length ? ` Skipped ${skipped.length} already a lead or a client: ${skipped.slice(0, 5).join(', ')}${skipped.length > 5 ? '…' : ''}.` : '') +
-      (added ? ' Their emails are being written now; they show on Today once ready.' : ''),
+      (added ? ' They show on Today.' : ''),
   };
 }
 
@@ -344,9 +273,8 @@ export async function updateLeadAction(form: FormData) {
   // Nothing is saved from a form with no company name or an email that isn't one.
   if (!company || !contact) return;
   const db = await getDb();
-  const [before] = await db.select({ emailBody: leads.emailBody, company: leads.company, nameAsFound: leads.nameAsFound, fitDecision: leads.fitDecision }).from(leads).where(eq(leads.id, id));
+  const [before] = await db.select({ company: leads.company, nameAsFound: leads.nameAsFound, fitDecision: leads.fitDecision }).from(leads).where(eq(leads.id, id));
   if (!before) return;
-  const emailBody = String(form.get('emailBody') ?? '');
   await db
     .update(leads)
     .set({
@@ -358,16 +286,12 @@ export async function updateLeadAction(form: FormData) {
       website: domainOf(str(form, 'website')),
       city: str(form, 'city'),
       segment: str(form, 'segment'),
-      emailSubject: str(form, 'emailSubject'),
-      emailBody,
-      linkedinMessage: String(form.get('linkedinMessage') ?? ''),
       updatedAt: new Date(),
     })
     .where(eq(leads.id, id));
   // The contact goes through the same path as Today's contact form: people list, confirmation,
-  // timeline. A new person gets an email written to them, unless the draft was edited in this save.
-  const saved = await saveContactEdit(db, id, contact);
-  if (saved?.newPerson && emailBody === before.emailBody) after(async () => redraftForContact(await getDb(), await liveServices(), id));
+  // timeline.
+  await saveContactEdit(db, id, contact);
   refreshLeadPages(id);
   revalidatePath('/today');
 }
@@ -395,12 +319,7 @@ export async function setLeadStatusAction(form: FormData) {
   const id = Number(str(form, 'id'));
   const status = STATUS_ACTIONS[str(form, 'action')];
   if (!id || !status) return;
-  // Research again keeps what the fit was judged before on the timeline.
-  if (status === 'New') await recordAssessments(await getDb(), [id], await actorName());
   await applyStage(await getDb(), [id], status);
-  // Research again: a fresh set of attempts.
-  if (status === 'New') await (await getDb()).update(leads).set({ researchAttempts: 0 }).where(eq(leads.id, id));
-  if (status === 'New') await researchNow();
   refreshLeadPages(id);
 }
 
@@ -417,13 +336,8 @@ export async function bulkLeadAction(form: FormData) {
     await db.delete(tasks).where(inArray(tasks.leadId, ids));
   } else if (action === 'restore') {
     for (const id of ids) await restoreLead(db, id, await actorName());
-  } else if (action === 'reassess') {
-    if (await reassessLeads(db, ids, await actorName())) await researchNow();
   } else if (STATUS_ACTIONS[action]) {
-    if (STATUS_ACTIONS[action] === 'New') await recordAssessments(db, ids, await actorName());
     await applyStage(db, ids, STATUS_ACTIONS[action]);
-    if (STATUS_ACTIONS[action] === 'New') await db.update(leads).set({ researchAttempts: 0 }).where(inArray(leads.id, ids));
-    if (STATUS_ACTIONS[action] === 'New') await researchNow();
   }
   refreshLeadPages();
 }
@@ -438,60 +352,6 @@ export async function addLeadAsClientAction(form: FormData) {
   revalidatePath('/targets');
 }
 
-/**
- * Reassess fit: a company ruled out or waiting on review is researched again under the evidence
- * rules. Its earlier assessment stays on the timeline; nothing else about the lead is reset.
- */
-export async function reassessFitAction(form: FormData) {
-  const id = Number(str(form, 'id'));
-  if (!(await mayActOn(id))) return;
-  if (await reassessLeads(await getDb(), [id], await actorName())) await researchNow();
-  refreshLeadPages(id);
-}
-
-/** A person confirms the company fits: contacts are found and drafts written, keeping their call. */
-export async function confirmFitAction(form: FormData) {
-  const id = Number(str(form, 'id'));
-  if (!(await mayActOn(id))) return;
-  if (await confirmFit(await getDb(), id, await actorName(), str(form, 'note').slice(0, 500))) await researchNow();
-  refreshLeadPages(id);
-}
-
-/** A person decides a company waiting on review isn't a fit. */
-export async function markNotFitAction(form: FormData) {
-  const id = Number(str(form, 'id'));
-  if (!(await mayActOn(id))) return;
-  await markNotFit(await getDb(), id, await actorName(), str(form, 'note').slice(0, 500));
-  refreshLeadPages(id);
-}
-
-/** Scans the news for new plants and warehouses right now. */
-export async function scanRadarAction() {
-  await requireAdmin();
-  const r = await scanRadar(await getDb(), await liveServices(), undefined, { force: true });
-  revalidatePath('/');
-  return r.error ? { ok: false, message: `The news scan failed: ${r.error}` } : { ok: true, message: r.added ? `Found ${r.added} new opening${r.added === 1 ? '' : 's'}.` : 'No new openings since the last scan.' };
-}
-
-/** A new facility from the news becomes a lead, with the article as its buying signal. */
-export async function addOpportunityAction(form: FormData) {
-  await requireAdmin();
-  const db = await getDb();
-  const leadId = await addOpportunityAsLead(db, Number(str(form, 'id')));
-  if (leadId) {
-    await assignUnowned(db);
-    await researchNow();
-  }
-  refreshLeadPages();
-}
-
-export async function dismissOpportunityAction(form: FormData) {
-  await requireAdmin();
-  const db = await getDb();
-  await db.update(opportunities).set({ status: 'dismissed' }).where(eq(opportunities.id, Number(str(form, 'id'))));
-  revalidatePath('/');
-}
-
 /** Makes someone else at the company the lead's main contact. */
 export async function makePrimaryAction(form: FormData) {
   if (!(await mayActOn(Number(str(form, 'id'))))) return;
@@ -500,8 +360,7 @@ export async function makePrimaryAction(form: FormData) {
   if (leadId) {
     // A new point of contact: their tier comes with them (the one the team chose, else worked out from
     // the title, see makePrimary), calls count afresh, and the email is rewritten for them.
-    await newContactNamed(db, leadId);
-    after(async () => redraftForContact(await getDb(), await liveServices(), leadId));
+    await db.update(leads).set({ contactSince: new Date() }).where(eq(leads.id, leadId));
     refreshLeadPages(leadId);
     revalidatePath('/today');
   }
@@ -510,8 +369,7 @@ export async function makePrimaryAction(form: FormData) {
 
 /**
  * The team found that someone no longer works at the company (their LinkedIn shows an end date
- * Google hadn't picked up). They are removed; if they were the main contact, the next confirmed
- * person at the company takes over and the email is rewritten for them.
+ * Google hadn't picked up). They are removed (a main contact is set aside); pick another as main contact.
  */
 export async function markLeftAction(form: FormData) {
   const leadId = Number(str(form, 'id'));
@@ -519,13 +377,9 @@ export async function markLeftAction(form: FormData) {
   const db = await getDb();
   const [person] = await db.select().from(people).where(eq(people.id, Number(str(form, 'personId'))));
   if (!person || person.leadId !== leadId) return;
-  if (person.isPrimary) {
-    const r = await escalate(db, leadId, 'left', new Date(), 'marked by the team');
-    if (r.switched) after(async () => redraftForContact(await getDb(), await liveServices(), leadId));
-  } else {
-    await db.delete(people).where(eq(people.id, person.id));
-    await logActivity(db, leadId, 'note', `${person.name} no longer works at the company (marked by the team); removed from the people to contact.`);
-  }
+  if (person.isPrimary) await db.update(people).set({ passedAt: new Date(), passedReason: 'left' }).where(eq(people.id, person.id));
+  else await db.delete(people).where(eq(people.id, person.id));
+  await logActivity(db, leadId, 'note', `${person.name} no longer works at the company (marked by the team); not to be contacted.`);
   refreshLeadPages(leadId);
   revalidatePath('/today');
   revalidatePath('/contacts');
@@ -552,48 +406,6 @@ export async function addActivityAction(form: FormData) {
   refreshLeadPages(id);
 }
 
-/** Writes the draft for the lead's next follow-up email now instead of waiting for the next run. */
-export async function writeFollowUpAction(form: FormData) {
-  if (!(await mayActOn(Number(str(form, 'id'))))) return;
-  const id = Number(str(form, 'id'));
-  const db = await getDb();
-  const [lead] = await db.select().from(leads).where(eq(leads.id, id));
-  if (!lead || lead.status === 'Deleted' || !(await nextEmailRound(db, id))) return;
-  const r = await draftFollowUp(db, await liveServices(), lead);
-  if (!r.ok) await logActivity(db, id, 'error', `Couldn't draft the follow-up: ${r.error}`);
-  refreshLeadPages(id);
-}
-
-/**
- * The next follow-up email (as edited) has been sent by hand, or is skipped: its step is logged as done
- * and the draft is used up. Nothing is ever sent from here.
- */
-export async function sendFollowUpAction(form: FormData) {
-  if (!(await mayActOn(Number(str(form, 'id'))))) return;
-  const id = Number(str(form, 'id'));
-  const skip = str(form, 'skip') === '1';
-  const db = await getDb();
-  const [lead] = await db.select().from(leads).where(eq(leads.id, id));
-  const task = lead && lead.status !== 'Deleted' ? await nextEmailRound(db, id) : null;
-  if (!lead || !task) return;
-  const subject = str(form, 'followUpSubject') || lead.followUpSubject;
-  const now = new Date();
-  await db
-    .update(tasks)
-    .set({ doneAt: now, outcome: skip ? 'skipped' : 'done', followUpFrom: skip ? '' : JSON.stringify({ subject: lead.followUpSubject, body: lead.followUpBody, step: lead.followUpStep }) })
-    .where(and(eq(tasks.id, task.id), isNull(tasks.doneAt)));
-  await db
-    .update(leads)
-    .set({ followUpSubject: '', followUpBody: '', ...(skip ? {} : { followUpStep: task.followUpRound, mailOutcome: ['', 'Not sent'].includes(lead.mailOutcome) ? 'Sent' : lead.mailOutcome }), updatedAt: now })
-    .where(eq(leads.id, id));
-  await logActivity(db, id, skip ? 'note' : 'follow_up_sent', skip ? `Follow-up ${task.followUpRound} skipped` : `Follow-up ${task.followUpRound} sent${subject ? `: “${subject}”` : ''}`);
-  await junkIfComplete(db, id, now);
-  await markCompanyDay(db, id, task.ownerId);
-  refreshLeadPages(id);
-  revalidatePath('/today');
-  revalidatePath('/followups');
-}
-
 /** Puts a Deleted lead back at the stage it was in (its history was never removed). */
 export async function restoreLeadAction(form: FormData) {
   const id = Number(str(form, 'id'));
@@ -601,23 +413,6 @@ export async function restoreLeadAction(form: FormData) {
   await restoreLead(await getDb(), id, await actorName());
   refreshLeadPages(id);
   revalidatePath('/followups');
-}
-
-/** Looks for fresh buying signals for one lead. */
-export async function refreshSignalsAction(form: FormData) {
-  if (!(await mayActOn(Number(str(form, 'id'))))) return;
-  const id = Number(str(form, 'id'));
-  const db = await getDb();
-  const [lead] = await db.select().from(leads).where(eq(leads.id, id));
-  if (!lead) return;
-  const { signals, error } = await findSignals(await liveServices(), lead.company);
-  if (error) await logActivity(db, id, 'error', `News search failed: ${error}`);
-  else {
-    const known = new Set(lead.signals.map((s) => s.url));
-    for (const s of signals) if (!known.has(s.url)) await logActivity(db, id, 'signal', `${s.headline}${s.source ? ` (${s.source}${s.date ? `, ${s.date}` : ''})` : ''}`);
-    await db.update(leads).set({ signals, signalsCheckedAt: new Date() }).where(eq(leads.id, id));
-  }
-  refreshLeadPages(id);
 }
 
 export async function deleteLeadAction(form: FormData) {
@@ -660,43 +455,6 @@ async function leadsOfSegment(segment: string): Promise<number[]> {
   const want = normSegment(segment);
   const rows = await db.select({ id: leads.id, segment: leads.segment }).from(leads);
   return rows.filter((r) => normSegment(r.segment) === want).map((r) => r.id);
-}
-
-export async function saveIcpAction(form: FormData) {
-  await requireAdmin();
-  const db = await getDb();
-  const id = Number(str(form, 'id'));
-  const fields = icpFields(form);
-  if (!fields.segment) return;
-  // Each segment name belongs to one ICP: leads are checked against the ICP their segment names.
-  const all = await db.select({ id: icps.id, segment: icps.segment }).from(icps);
-  const clash = all.find((i) => i.id !== id && normSegment(i.segment) === normSegment(fields.segment));
-  if (clash) redirect(`/targets?icpError=${encodeURIComponent(`Another ICP is already called "${clash.segment}". Give each ICP its own name.`)}`);
-  const before = all.find((i) => i.id === id);
-  if (id) await db.update(icps).set(fields).where(eq(icps.id, id));
-  else await db.insert(icps).values(fields);
-  // Renamed: its leads keep it (their segment is its name).
-  if (before && before.segment !== fields.segment) {
-    const moved = await leadsOfSegment(before.segment);
-    for (let i = 0; i < moved.length; i += 500) await db.update(leads).set({ segment: fields.segment }).where(inArray(leads.id, moved.slice(i, i + 500)));
-  }
-  revalidatePath('/targets');
-  revalidatePath('/leads');
-}
-
-export async function deleteIcpAction(form: FormData) {
-  await requireAdmin();
-  const db = await getDb();
-  const id = Number(str(form, 'id'));
-  const [icp] = await db.select().from(icps).where(eq(icps.id, id));
-  if (!icp) return;
-  // Its leads would be left with a segment no ICP has: switching it off keeps them readable.
-  const using = await leadsOfSegment(icp.segment);
-  if (using.length) {
-    redirect(`/targets?icpError=${encodeURIComponent(`${using.length} lead${using.length === 1 ? ' uses' : 's use'} the "${icp.segment}" ICP. Switch it off (untick Active) instead of deleting it.`)}`);
-  }
-  await db.delete(icps).where(eq(icps.id, id));
-  revalidatePath('/targets');
 }
 
 /** The last row of the client grid: one client typed in by hand. */
@@ -794,21 +552,8 @@ export async function saveSettingsAction(_prev: { message: string; ok: boolean }
   await requireAdmin();
   const db = await getDb();
   const current = await getSettings(db);
-  const provider = str(form, 'aiProvider') as 'deepseek' | 'anthropic';
-  let model = str(form, 'aiModel');
-  // Switching provider without touching the model: use that provider's default model.
-  if (provider !== current.aiProvider && model === current.aiModel) model = DEFAULT_MODELS[provider] ?? model;
   const parsed = settingsSchema.safeParse({
-    manufacturingPerAssociate: str(form, 'manufacturingPerAssociate'),
-    logisticsPerAssociate: str(form, 'logisticsPerAssociate'),
-    radarEnabled: form.get('radarEnabled') === 'on',
-    prospectsPerRun: str(form, 'prospectsPerRun'),
-    prospectDay: current.prospectDay,
-    morningSearch: form.get('morningSearch') === 'on',
-    dailySearchBudget: str(form, 'dailySearchBudget'),
-    aiProvider: provider,
-    aiModel: model,
-    aiEffort: str(form, 'aiEffort'),
+    ...current,
     senderName: str(form, 'senderName'),
     senderTitle: str(form, 'senderTitle'),
     senderCompany: str(form, 'senderCompany'),

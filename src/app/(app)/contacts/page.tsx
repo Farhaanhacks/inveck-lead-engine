@@ -1,16 +1,11 @@
 import Link from 'next/link';
 import { and, desc, eq, ilike, ne, or, sql, type SQL } from 'drizzle-orm';
 import { getDb } from '@/lib/db';
-import { tidyContacts } from '@/lib/verify-contacts';
-import { redraftForContact } from '@/lib/pipeline/redraft';
-import { liveServices } from '@/lib/run-driver';
-import { after } from 'next/server';
 import { icps, leads, people } from '@/lib/db/schema';
 import { PageHeader } from '@/components/page-header';
 import { AutoFilterForm } from '@/components/auto-filter-form';
 import { getCurrentUser } from '@/lib/users';
 import { ownerScope } from '@/lib/access';
-import { bestEffort } from '@/lib/best-effort';
 import { icpFor, tierOf } from '@/lib/tiers';
 import { TierBadge } from '@/components/tier-badge';
 
@@ -21,11 +16,6 @@ export default async function ContactsPage({ searchParams }: PageProps<'/contact
   const q = typeof sp.q === 'string' ? sp.q.trim() : '';
   const page = Math.max(1, Number(sp.page) || 1);
   const db = await getDb();
-  // Nobody who has left their company is listed.
-  // (and nobody INVECK doesn't contact: off the ICP lists, or based outside India).
-  const promoted = await bestEffort('tidying contacts', () => tidyContacts(db), [] as number[]);
-  if (promoted.length) after(async () => { const d = await getDb(); const svc = await liveServices(); for (const id of promoted) await redraftForContact(d, svc, id); });
-
   // Decision-makers only: not people found at a company who aren't a contact for its site.
   const filters: SQL[] = [ne(people.passedReason, 'excluded')];
   const owner = ownerScope((await getCurrentUser())!);

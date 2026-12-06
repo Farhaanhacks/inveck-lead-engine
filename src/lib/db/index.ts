@@ -5,14 +5,12 @@ import * as schema from './schema';
 import { SCHEMA_STATEMENTS } from './migrate';
 import { BLOG_SCHEMA_STATEMENTS } from '../blogs/db/ddl';
 import { ensureBlogProfile } from '../blogs/seed';
-import { switchOffSerperSearchOnce } from '../lead-feed';
 import { removeTopFromP1, upgradeLogisticsIcpV2, upgradeLogisticsIcpV3, seedIfEmpty, upgradeIcpsV2, upgradeManufacturingDealBreakersV5, upgradeManufacturingHeavyV4, upgradeManufacturingIndustriesV3 } from './seed';
 import { ensureBlogsUser, ensureMarketingUser, seedUsers } from '../passwords';
 import { reconcileFollowUpsOnce } from '../follow-up-reconcile';
 import { endWrongNumberSequencesOnce } from '../follow-up-sequence';
 import { migrateEmailTemplatesOnce, seedConfiguration } from '../config';
 import { backfillSignatureDetails } from '../mail/signature';
-import { recheckUnplacedContactsOnce, restoreFindStepsOnce, retireWithoutContactOnce } from '../escalate';
 import { approveSheetLeadsOnce } from '../ca-sheet';
 import { retireRemovedStatuses } from '../retired-statuses';
 
@@ -74,12 +72,8 @@ async function connect(): Promise<Db> {
     await seedConfiguration(db);
     await migrateEmailTemplatesOnce(db);
     await ensureMarketingUser(db);
-    await switchOffSerperSearchOnce(db);
     await endWrongNumberSequencesOnce(db);
     await reconcileFollowUpsOnce(db);
-    await retireWithoutContactOnce(db);
-    await restoreFindStepsOnce(db);
-    await recheckUnplacedContactsOnce(db);
     await approveSheetLeadsOnce(db);
     await retireRemovedStatuses(db);
   } catch (e) {
