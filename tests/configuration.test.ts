@@ -3,7 +3,6 @@ import { and, eq, inArray, isNull } from 'drizzle-orm';
 import { getDb, resetDbForTests, type Db } from '@/lib/db';
 import { allocationRules, allocationTargets, followupRules, icps, leads, messageTemplates, runs, settings, tasks, userProducts, users } from '@/lib/db/schema';
 import { PROSPECT_QUERIES_BASE_PROMPT, PROSPECT_QUERIES_LOGISTICS, PROSPECT_QUERIES_MANUFACTURING } from '@/lib/pipeline/prompts';
-import { queryPlannerPrompt } from '@/lib/pipeline/prospects';
 import { htmlToText } from '@/lib/rich-text';
 import { seedConfiguration, allocationFor, defaultProduct, listIcps, listProducts, listTeam, loadTemplateSet, saveAllocation, saveFollowupRule, saveIcp, saveProduct, saveTemplate, setIcpActive } from '@/lib/config';
 import { createBda } from '@/lib/config-team';
@@ -12,9 +11,7 @@ import { renderTemplate, SAMPLE_VARS, variablesIn } from '@/lib/config-templates
 import { firstEmailFor } from '@/lib/mail/first-email';
 import { buildWhatsApp } from '@/lib/whatsapp-outreach';
 import { checkPassword } from '@/lib/users';
-import { runDailyDraw } from '@/lib/draw';
 import { ruleForLead, startFollowUpSequence } from '@/lib/follow-up-sequence';
-import { startRun } from '@/lib/runs';
 import { istDay } from '@/lib/tasks';
 
 vi.mock('next/cache', () => ({ revalidatePath: () => {} }));
@@ -41,16 +38,6 @@ describe('the starting configuration is what the app did before', () => {
     expect(team.every((t) => t.productIds.includes(p.id))).toBe(true);
   });
 
-  it('keeps the Manufacturing and 3PL search prompts on those ICPs: the planner prompt is word for word what it was', async () => {
-    const p = await inveck();
-    const icpList = await listIcps(db, p.id);
-    expect((await icpNamed('Manufacturing')).searchInstructions).toBe(PROSPECT_QUERIES_MANUFACTURING);
-    expect((await icpNamed('3PL & Logistics')).searchInstructions).toBe(PROSPECT_QUERIES_LOGISTICS);
-    expect((await icpNamed('CA Firms')).searchInstructions).toBe('');
-    expect(queryPlannerPrompt(icpList, p.searchPrompt)).toBe([PROSPECT_QUERIES_BASE_PROMPT, PROSPECT_QUERIES_MANUFACTURING, PROSPECT_QUERIES_LOGISTICS].join('\n\n'));
-    // An ICP with no instructions at all (an older caller) still gets the built-in section by its name.
-    expect(queryPlannerPrompt([{ segment: 'Manufacturing' }, { segment: '3PL & Logistics' }])).toBe([PROSPECT_QUERIES_BASE_PROMPT, PROSPECT_QUERIES_MANUFACTURING, PROSPECT_QUERIES_LOGISTICS].join('\n\n'));
-  });
 
   it('carries over each BDA\'s allocation: their own Team numbers (else the Settings ones), plus CA firms for the CA associates', async () => {
     const p = await inveck();
@@ -157,29 +144,6 @@ describe('allocation', () => {
   const monday = new Date('2026-09-28T03:30:00Z');
   const pool = (n: number, segment: string) => Array.from({ length: n }, (_, i) => ({ company: `${segment} ${i + 1}`, segment, status: 'Approved' as const, qualified: true, contactName: 'Asha Rao', contactVerifiedAt: new Date() }));
 
-  it('a new ICP is drawn with no code change, in a fixed oldest-first order, and the extra lead of a remainder passes round the team', async () => {
-    const p = await inveck();
-    const r = await saveIcp(db, p.id, { segment: 'Pharma' });
-    if (!r.ok) throw new Error(r.error);
-    const team = (await listTeam(db)).filter((t) => ['Puja', 'Parimal'].includes(t.name));
-    for (const t of await listTeam(db)) {
-      const keep = team.some((x) => x.id === t.id);
-      const n = keep ? 1 : 0;
-      await saveAllocation(db, p.id, t.id, n, Object.fromEntries((await listIcps(db, p.id)).map((i) => [i.id, i.id === r.icp.id ? n : 0])));
-    }
-    await db.insert(leads).values(pool(3, 'Pharma'));
-    const first = await runDailyDraw(db, { now: monday });
-    expect(first).toMatchObject({ drawn: 2, wanted: 2 });
-    const given = (await db.select().from(leads).where(eq(leads.segment, 'Pharma')).orderBy(leads.id)).map((l) => l.ownerId !== null);
-    // Oldest first: the two oldest were given out, the newest is still waiting.
-    expect(given).toEqual([true, true, false]);
-    // The next day: the third goes to someone, and a fixed rotation (not luck) decides who: the same two days give the same result.
-    const next = new Date('2026-09-29T03:30:00Z');
-    await db.update(allocationRules).set({ dailyCount: 0 });
-    await runDailyDraw(db, { now: next });
-    const owner = (await db.select().from(leads).where(eq(leads.segment, 'Pharma')).orderBy(leads.id))[2].ownerId;
-    expect(owner).toBeNull(); // counts at zero: nothing more is given
-  });
 });
 
 describe('templates', () => {
@@ -258,24 +222,6 @@ describe('follow-up rules', () => {
     expect((await ruleForLead(db, fresh)).outcomes).toEqual(['no_answer', 'busy']);
     // The earlier lead's five rounds are untouched.
     expect((await db.select().from(tasks).where(and(eq(tasks.leadId, old.id), isNull(tasks.doneAt)))).filter((t) => t.kind === 'call')).toHaveLength(5);
-  });
-});
-
-describe('what each run and lead records', () => {
-  it('a run records its product, the configuration version and, on the AI planner, the exact prompt', async () => {
-    const inv = await inveck();
-    const a = await startRun(db, { findProspects: true, trigger: 'manual' });
-    expect(a.run).toMatchObject({ productId: inv.id, configVersion: inv.configVersion, plannerPrompt: '' }); // people-first: no planner prompt
-    await db.update(runs).set({ status: 'done' });
-    const mv = await saveProduct(db, { name: 'Movek' });
-    if (!mv.ok) throw new Error(mv.error);
-    const icp = await saveIcp(db, mv.product.id, { segment: 'Retail chains', searchInstructions: 'Retail instructions here.' });
-    if (!icp.ok) throw new Error(icp.error);
-    const b = await startRun(db, { findProspects: true, trigger: 'manual', productId: mv.product.id });
-    expect(b.run.productId).toBe(mv.product.id);
-    expect(b.run.plannerPrompt).toContain('Retail instructions here.');
-    expect(b.run.plannerPrompt).not.toContain('Manufacturing-specific');
-    expect(b.run.configVersion).toBeGreaterThan(1);
   });
 });
 

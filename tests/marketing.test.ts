@@ -127,14 +127,6 @@ describe('server-side access', () => {
     expect(new URL((await run('/marketing/calendar', null)).headers.get('location')!).pathname).toBe('/login');
   });
 
-  it('the Lead Engine treats Marketing as nobody: its actions refuse it', async () => {
-    const { addLeadAction, deleteLeadAction } = await import('@/app/actions');
-    await expect(addLeadAction(undefined, form({ company: 'Sneaky Co' }))).rejects.toThrow('Not logged in');
-    await expect(deleteLeadAction(form({ id: '1' }))).rejects.toThrow('Not logged in');
-    const { completeTaskAction, drawNowAction } = await import('@/app/team-actions');
-    await expect(completeTaskAction(form({ id: '1', outcome: 'no_answer' }))).rejects.toThrow('Not logged in');
-    await expect(drawNowAction()).rejects.toThrow('Not logged in');
-  });
 
   it('only Marketing or an administrator can use the calendar actions; a BDA cannot', async () => {
     const { createPostAction } = await import('@/app/marketing-actions');

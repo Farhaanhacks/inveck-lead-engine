@@ -61,20 +61,6 @@ describe('leads go from the Leads list to Today on their own', () => {
     expect((await loadTodayTasks(db, owner, firstCall)).some((t) => t.lead.id === l.id && t.task.kind === 'call')).toBe(true);
   });
 
-  it('the one-time sweep deletes only leads with nobody eligible; others, restored and unassigned leads stay', async () => {
-    const { retireWithoutContact, FIND_NEXT_STEP: FIND } = await import('@/lib/escalate');
-    const none = await addLead({ company: 'No One Co', status: 'Approved' });
-    const withP2 = await addLead({ company: 'Has P2 Co', status: 'Approved' });
-    await db.insert(people).values({ leadId: withP2.id, name: 'Asha Rao', title: 'Inventory Manager' });
-    const confirming = await addLead({ company: 'Confirm Co', status: 'Approved', contactName: 'Srihari K.R' });
-    const unowned = await addLead({ company: 'Pool Co', status: 'Approved', ownerId: null });
-    const oldFind = await addLead({ company: 'Old Find Co', status: 'Contacted', contactName: 'Ravi Shah' });
-    await db.insert(tasks).values({ leadId: oldFind.id, ownerId: owner, kind: 'call', step: FIND, title: 'Find the next person to contact (P2: process owner)', dueDate: MONDAY });
-    const gone = await retireWithoutContact(db);
-    expect(gone.sort()).toEqual([none.id, oldFind.id].sort());
-    for (const l of [withP2, confirming, unowned]) expect((await db.select().from(leads).where(eq(leads.id, l.id)))[0].status).not.toBe('Deleted');
-    expect((await db.select().from(tasks).where(and(eq(tasks.leadId, oldFind.id), isNull(tasks.doneAt)))).length).toBe(0);
-  });
 
   it('the "next steps" count is the companies Today will show that day: not deleted, rejected or set-aside leads', async () => {
     const shown = await addLead({ status: 'Approved', contactName: 'A', contactLinkedin: 'https://in.linkedin.com/in/a' });

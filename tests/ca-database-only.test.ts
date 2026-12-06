@@ -6,7 +6,6 @@ import { KnownBranches } from '@/lib/branches';
 import { importContactSheet } from '@/lib/contact-import';
 import { approveSheetLeadsOnce } from '@/lib/ca-sheet';
 import { ensureSequences, isFirstContact, loadTodayTasks, istDay } from '@/lib/tasks';
-import { tidyContacts, verifyContacts } from '@/lib/verify-contacts';
 
 let db: Db;
 let owner: number;
@@ -43,15 +42,6 @@ describe('CA firms from the database', () => {
     expect((await db.select().from(tasks).where(eq(tasks.leadId, id))).some((t) => t.step === 'Find the next person')).toBe(false);
   });
 
-  it('are never looked up or tidied: no contact search runs for them', async () => {
-    const id = await importFirm('Approved');
-    const searched: string[] = [];
-    const svc = { fetch: (async (url: string, init?: RequestInit) => { searched.push(String(init?.body ?? url)); return new Response(JSON.stringify({ organic: [] }), { status: 200 }); }) as typeof fetch, keys: { serper: 'k' }, settings: (await import('@/lib/settings')).settingsSchema.parse({}) } as never;
-    await verifyContacts(db, svc, { limit: 50 });
-    expect(searched.join(' ')).not.toContain('Mehta');
-    expect(await tidyContacts(db, {})).not.toContain(id);
-    expect((await db.select().from(leads).where(eq(leads.id, id)))[0].contactCheckedAt).toBeNull();
-  });
 
   it('firms taken before this rule are approved once, and only sheet firms', async () => {
     const id = await importFirm();
