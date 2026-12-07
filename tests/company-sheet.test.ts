@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { and, eq, isNull } from 'drizzle-orm';
 import { getDb, resetDbForTests, type Db } from '@/lib/db';
 import { clients, leads, tasks, users } from '@/lib/db/schema';
-import { allocateCompanies, COMPANIES_PER_DAY, COMPANY_SHEET_SOURCE, importCompanySheet, parseCompanySheet, readSheetFile, segmentFor, sheetStats, type SheetCompany } from '@/lib/company-sheet';
+import { allocateCompanies, COMPANY_SHEET_SOURCE, importCompanySheet, parseCompanySheet, readSheetFile, redistributeToday, segmentFor, sheetStats, type SheetCompany } from '@/lib/company-sheet';
 import { ensureSequences } from '@/lib/tasks';
 
 let db: Db;
@@ -63,41 +63,57 @@ describe('importing', () => {
 });
 
 describe('giving out the companies', () => {
-  const team = async () => (await db.select().from(users).where(and(eq(users.role, 'bda'), eq(users.active, true)))).map((u) => u.id);
-
-  it('gives every associate 50 on a working day, a mix of the sheet, and the rest waits', async () => {
+  const team = async () => (await db.select().from(users).where(and(eq(users.role, 'bda'), eq(users.active, true))).orderBy(users.id));
+  /** Everyone's own numbers: the first two 50 Manufacturing, the rest 35 Manufacturing + 15 3PL. */
+  const setNumbers = async () => {
     const people = await team();
-    expect(people.length).toBeGreaterThan(1);
-    await importCompanySheet(db, Array.from({ length: people.length * COMPANIES_PER_DAY + 30 }, (_, i) => company(i + 1)));
+    for (const [i, u] of people.entries()) await db.update(users).set(i < 2 ? { drawManufacturing: 50, drawLogistics: 0 } : { drawManufacturing: 35, drawLogistics: 15 }).where(eq(users.id, u.id));
+    return people.map((u) => u.id);
+  };
+  const sheet = (m: number, l: number) => [...Array.from({ length: m }, (_, i) => company(i + 1, 'Manufacturing')), ...Array.from({ length: l }, (_, i) => company(m + i + 1, '3PL'))];
+  const countOf = async (owner: number, segment: string) => (await db.select().from(leads).where(and(eq(leads.ownerId, owner), eq(leads.segment, segment)))).length;
+
+  it('gives each associate their own numbers by segment, in the sheet order, and the rest waits', async () => {
+    const people = await setNumbers();
+    expect(people.length).toBe(4);
+    await importCompanySheet(db, sheet(300, 100));
     const done = await allocateCompanies(db, monday);
-    expect(done).toMatchObject({ day: '2026-12-07', given: people.length * COMPANIES_PER_DAY, left: 30 });
-    for (const id of people) {
-      const mine = await db.select().from(leads).where(eq(leads.ownerId, id));
-      expect(mine).toHaveLength(COMPANIES_PER_DAY);
-      expect(mine.every((l) => l.drawnOn === '2026-12-07')).toBe(true);
-    }
-    expect((await sheetStats(db)).left).toBe(30);
-    // The sheet's own order: the 30 left are the last 30 of it.
+    expect(done).toMatchObject({ day: '2026-12-07', given: 200, left: 200 });
+    expect([await countOf(people[0], 'Manufacturing'), await countOf(people[0], '3PL & Logistics')]).toEqual([50, 0]);
+    expect([await countOf(people[1], 'Manufacturing'), await countOf(people[1], '3PL & Logistics')]).toEqual([50, 0]);
+    for (const id of people.slice(2)) expect([await countOf(id, 'Manufacturing'), await countOf(id, '3PL & Logistics')]).toEqual([35, 15]);
     const waiting = await db.select().from(leads).where(isNull(leads.ownerId)).orderBy(leads.id);
-    expect(waiting.map((l) => l.company)).toEqual(Array.from({ length: 30 }, (_, i) => name(people.length * COMPANIES_PER_DAY + i + 1)));
+    expect(waiting.filter((l) => l.segment === 'Manufacturing')).toHaveLength(300 - 170);
   });
 
-  it('is safe to run again the same day, carries on the next working day, and gives nothing at the weekend', async () => {
-    const people = await team();
-    await importCompanySheet(db, Array.from({ length: people.length * COMPANIES_PER_DAY * 2 }, (_, i) => company(i + 1)));
+  it('is safe to run again, carries on the next working day, gives nothing at the weekend, and never fills one segment from the other', async () => {
+    const people = await setNumbers();
+    await importCompanySheet(db, sheet(340, 10));
     await allocateCompanies(db, monday);
     expect((await allocateCompanies(db, monday))!.given).toBe(0);
     expect(await allocateCompanies(db, saturday)).toBeNull();
-    expect(await allocateCompanies(db, tuesday)).toMatchObject({ given: people.length * COMPANIES_PER_DAY, left: 0 });
-    for (const id of people) expect(await db.select().from(leads).where(eq(leads.ownerId, id))).toHaveLength(COMPANIES_PER_DAY * 2);
+    // Only 10 companies of 3PL exist for 30 asked: the rest is not made up from Manufacturing.
+    expect((await db.select().from(leads).where(and(eq(leads.segment, '3PL & Logistics'), isNull(leads.ownerId)))).length).toBe(0);
+    const tue = await allocateCompanies(db, tuesday);
+    expect(tue!.given).toBe(170);
+    expect(people.length).toBe(4);
   });
 
-  it('gives less when the sheet runs out, and a company already worked is never taken back', async () => {
-    const people = await team();
-    await importCompanySheet(db, Array.from({ length: 10 }, (_, i) => company(i + 1)));
-    expect((await allocateCompanies(db, monday))!.given).toBe(10);
-    expect((await db.select().from(leads).where(isNull(leads.ownerId))).length).toBe(0);
-    expect(people.length).toBeGreaterThan(0);
+  it('takes back today\'s companies nobody has started and deals them again, keeping the ones already worked', async () => {
+    const people = await setNumbers();
+    await importCompanySheet(db, sheet(300, 100));
+    // Today's first deal, by the old even split (everyone the same).
+    await db.update(users).set({ drawManufacturing: 25, drawLogistics: 25 });
+    await allocateCompanies(db, monday);
+    const [worked] = await db.select().from(leads).where(eq(leads.ownerId, people[0])).limit(1);
+    await db.insert(tasks).values({ leadId: worked.id, ownerId: people[0], kind: 'call', step: 'Day 1', title: 'Call', dueDate: '2026-12-07', slot: 'day', doneAt: new Date(), outcome: 'connected' });
+    await setNumbers();
+    const r = await redistributeToday(db, monday);
+    expect(r).toMatchObject({ takenBack: 199 });
+    expect((await db.select().from(leads).where(eq(leads.id, worked.id)))[0].ownerId).toBe(people[0]);
+    // Puja/Anchal-type people end on 50 Manufacturing; the others on 35 + 15 (the worked one keeps its place in its owner's count).
+    for (const id of people.slice(1, 2)) expect([await countOf(id, 'Manufacturing'), await countOf(id, '3PL & Logistics')]).toEqual([50, 0]);
+    for (const id of people.slice(2)) expect([await countOf(id, 'Manufacturing'), await countOf(id, '3PL & Logistics')]).toEqual([35, 15]);
   });
 });
 

@@ -733,4 +733,8 @@ export const SCHEMA_STATEMENTS = [
   `INSERT INTO settings (key, value) SELECT 'threeDayFollowUpV1', jsonb_build_object('at', now()) ON CONFLICT (key) DO NOTHING`,
   // Each extra contact at a company has its own call, mail and LinkedIn status and remarks in the Tracker.
   ...['call_status', 'call_feedback', 'call_remark', 'mail_outcome', 'linkedin_outcome', 'remark'].map((c) => `ALTER TABLE people ADD COLUMN IF NOT EXISTS ${c} TEXT NOT NULL DEFAULT ''`),
+  // Daily numbers from the company sheet (set once; changeable on the Team page): Puja and Anchal 50 Manufacturing each, Parimal and Anuradha 35 Manufacturing + 15 3PL each.
+  `UPDATE users SET draw_manufacturing = 50, draw_logistics = 0 WHERE role = 'bda' AND (lower(name) LIKE 'puja%' OR lower(name) LIKE 'anchal%' OR lower(name) LIKE 'aanchal%') AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'sheetQuotaV1')`,
+  `UPDATE users SET draw_manufacturing = 35, draw_logistics = 15 WHERE role = 'bda' AND (lower(name) LIKE 'parimal%' OR lower(name) LIKE 'anuradha%') AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'sheetQuotaV1')`,
+  `INSERT INTO settings (key, value) SELECT 'sheetQuotaV1', jsonb_build_object('at', now()) ON CONFLICT (key) DO NOTHING`,
 ];

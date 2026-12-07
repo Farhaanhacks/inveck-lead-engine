@@ -17,7 +17,7 @@ import { moveAfterOutreach, stageAfterOutreach, undoOutreachStage } from '@/lib/
 import { logActivity } from '@/lib/activity';
 import { clockIn, clockOut } from '@/lib/attendance';
 import { canReassign } from '@/lib/assign';
-import { allocateCompanies } from '@/lib/company-sheet';
+import { allocateCompanies, redistributeToday } from '@/lib/company-sheet';
 import { runCaDraw, setCaPause } from '@/lib/ca-sheet';
 import { CALL_FEEDBACK, CLIENT_OUTCOMES, cleanDay, cleanPhone, CONTACT_FIELDS, NOT_INTERESTED, validTrackerValue, type TrackerField } from '@/lib/tracker';
 import { mayActOn } from '@/lib/access';
@@ -673,7 +673,7 @@ export async function saveContactFormAction(_prev: ContactFormState, form: FormD
 export async function setCaPauseAction(form: FormData) {
   const user = await requireUser();
   if (user.role !== 'admin') return;
-  const day = cleanDay(str(form, 'until'));
+  const day = form.get('indefinitely') ? '9999-12-31' : cleanDay(str(form, 'until'));
   await setCaPause(await getDb(), day > istDay() ? day : '');
   for (const p of ['/team', '/today']) revalidatePath(p);
 }
@@ -690,6 +690,30 @@ export async function giveCompaniesNowAction() {
     console.error('[ca-sheet] draw failed:', e instanceof Error ? e.message : e);
   }
   for (const p of ['/team', '/today', '/tracker', '/leads']) revalidatePath(p);
+}
+
+/** Takes back today's companies nobody has started on and gives them out again by each person's numbers (administrators). */
+export async function redistributeTodayAction() {
+  const user = await requireUser();
+  if (user.role !== 'admin') return;
+  await redistributeToday(await getDb());
+  for (const p of ['/team', '/today', '/tracker', '/leads']) revalidatePath(p);
+}
+
+/** One associate's daily numbers from the company sheet, Manufacturing and 3PL & Logistics (Team page, administrators). */
+export async function saveCompanyQuotaAction(form: FormData) {
+  const user = await requireUser();
+  if (user.role !== 'admin') return;
+  const id = Number(form.get('userId'));
+  const count = (name: string) => {
+    const n = Math.round(Number(form.get(name)));
+    return Number.isFinite(n) ? Math.min(200, Math.max(0, n)) : null;
+  };
+  const manufacturing = count('manufacturing');
+  const logistics = count('logistics');
+  if (!id || manufacturing === null || logistics === null) return;
+  await (await getDb()).update(users).set({ drawManufacturing: manufacturing, drawLogistics: logistics }).where(and(eq(users.id, id), eq(users.role, 'bda')));
+  revalidatePath('/team');
 }
 
 const QUICK_FIELDS = { contactPhone: 'number', contactLinkedin: 'LinkedIn', contactEmail: 'email' } as const;

@@ -1,6 +1,6 @@
-import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
 import type { Db } from './db';
-import { clients, icps, leads, users } from './db/schema';
+import { clients, icps, leads, tasks, users } from './db/schema';
 import { KnownBranches } from './branches';
 import { defaultProduct, listIcps } from './config';
 import { LOGISTICS, MANUFACTURING } from './db/seed';
@@ -106,52 +106,91 @@ export async function importCompanySheet(db: Db, companies: SheetCompany[]): Pro
   return { added: rows.length, skipped };
 }
 
-/** The associates who are given companies: every active team member. */
-async function team(db: Db): Promise<number[]> {
-  return (await db.select({ id: users.id }).from(users).where(and(eq(users.role, 'bda'), eq(users.active, true))).orderBy(asc(users.id))).map((u) => u.id);
+/** The associates who are given companies, each with their own daily numbers: Manufacturing and 3PL & Logistics. */
+async function team(db: Db): Promise<{ id: number; manufacturing: number; logistics: number }[]> {
+  const rows = await db.select().from(users).where(and(eq(users.role, 'bda'), eq(users.active, true))).orderBy(asc(users.id));
+  return rows.map((u) =>
+    u.drawManufacturing == null && u.drawLogistics == null
+      ? { id: u.id, manufacturing: COMPANIES_PER_DAY, logistics: 0 }
+      : { id: u.id, manufacturing: u.drawManufacturing ?? 0, logistics: u.drawLogistics ?? 0 },
+  );
 }
 
+const manufacturingSql = sql`${leads.segment} = ${MANUFACTURING}`;
+
 /**
- * On a working day (not a weekend or a holiday set in Settings), gives each associate the next companies from the pool, up to
- * COMPANIES_PER_DAY for the day, dealt out in turn so each gets a mix of the sheet. Safe to call again: it only tops up what a person is
- * still short of today. Returns what was given, or null on a day off.
+ * On a working day (not a weekend or a holiday set in Settings), gives each associate the next companies from the pool, up to their own
+ * daily numbers (Manufacturing and 3PL & Logistics, set on the Team page: 50 in all), in sheet order. A segment that runs short is not
+ * filled from the other. Safe to call again: it only tops up what a person is still short of today. Returns what was given, or null on a day off.
  */
 export async function allocateCompanies(db: Db, now = new Date()): Promise<{ day: string; given: number; left: number } | null> {
   const day = istDay(now);
   if (firstWorkingDay(day, await getHolidays(db)) !== day) return null;
   const people = await team(db);
   if (!people.length) return { day, given: 0, left: await poolLeft(db) };
-  const have = new Map(
-    (
-      await db
-        .select({ ownerId: leads.ownerId, n: sql<number>`count(*)::int` })
-        .from(leads)
-        .where(and(eq(leads.source, COMPANY_SHEET_SOURCE), eq(leads.drawnOn, day)))
-        .groupBy(leads.ownerId)
-    ).map((r) => [r.ownerId, Number(r.n)] as const),
-  );
-  const need = new Map(people.map((id) => [id, Math.max(0, COMPANIES_PER_DAY - (have.get(id) ?? 0))] as const));
-  const total = [...need.values()].reduce((a, b) => a + b, 0);
-  if (!total) return { day, given: 0, left: await poolLeft(db) };
-  const pool = await db.select({ id: leads.id }).from(leads).where(and(eq(leads.source, COMPANY_SHEET_SOURCE), isNull(leads.ownerId), eq(leads.status, 'Approved'))).orderBy(asc(leads.id)).limit(total);
-  const mine = new Map<number, number[]>(people.map((id) => [id, []]));
-  let turn = 0;
-  for (const { id } of pool) {
-    for (let tries = 0; tries < people.length; tries++) {
-      const owner = people[turn++ % people.length];
-      if (mine.get(owner)!.length < need.get(owner)!) {
-        mine.get(owner)!.push(id);
-        break;
+  const haveRows = await db
+    .select({ ownerId: leads.ownerId, segment: leads.segment, n: sql<number>`count(*)::int` })
+    .from(leads)
+    .where(and(eq(leads.source, COMPANY_SHEET_SOURCE), eq(leads.drawnOn, day)))
+    .groupBy(leads.ownerId, leads.segment);
+  const have = (owner: number, m: boolean) => haveRows.filter((r) => r.ownerId === owner && (r.segment === MANUFACTURING) === m).reduce((a, r) => a + Number(r.n), 0);
+  let given = 0;
+  for (const m of [true, false]) {
+    const need = new Map(people.map((u) => [u.id, Math.max(0, (m ? u.manufacturing : u.logistics) - have(u.id, m))] as const));
+    const total = [...need.values()].reduce((a, b) => a + b, 0);
+    if (!total) continue;
+    const pool = await db
+      .select({ id: leads.id })
+      .from(leads)
+      .where(and(eq(leads.source, COMPANY_SHEET_SOURCE), isNull(leads.ownerId), eq(leads.status, 'Approved'), m ? manufacturingSql : sql`NOT (${manufacturingSql})`))
+      .orderBy(asc(leads.id))
+      .limit(total);
+    const mine = new Map<number, number[]>(people.map((u) => [u.id, []]));
+    let turn = 0;
+    for (const { id } of pool) {
+      for (let tries = 0; tries < people.length; tries++) {
+        const owner = people[turn++ % people.length].id;
+        if (mine.get(owner)!.length < need.get(owner)!) {
+          mine.get(owner)!.push(id);
+          break;
+        }
       }
     }
-  }
-  let given = 0;
-  for (const [owner, ids] of mine) {
-    if (!ids.length) continue;
-    const got = await db.update(leads).set({ ownerId: owner, drawnOn: day, updatedAt: now }).where(and(inArray(leads.id, ids), isNull(leads.ownerId))).returning({ id: leads.id });
-    given += got.length;
+    for (const [owner, ids] of mine) {
+      if (!ids.length) continue;
+      const got = await db.update(leads).set({ ownerId: owner, drawnOn: day, updatedAt: now }).where(and(inArray(leads.id, ids), isNull(leads.ownerId))).returning({ id: leads.id });
+      given += got.length;
+    }
   }
   return { day, given, left: await poolLeft(db) };
+}
+
+/**
+ * Takes back today's companies that nobody has started on (still Approved, no step done) and gives them out again by each person's
+ * numbers. Companies already worked stay where they are and count towards their owner's numbers.
+ */
+export async function redistributeToday(db: Db, now = new Date()): Promise<{ takenBack: number; given: number } | null> {
+  const day = istDay(now);
+  const back = await db
+    .select({ id: leads.id })
+    .from(leads)
+    .where(
+      and(
+        eq(leads.source, COMPANY_SHEET_SOURCE),
+        eq(leads.drawnOn, day),
+        eq(leads.status, 'Approved'),
+        isNotNull(leads.ownerId),
+        sql`NOT EXISTS (SELECT 1 FROM tasks t WHERE t.lead_id = ${leads.id} AND t.done_at IS NOT NULL)`,
+      ),
+    );
+  const ids = back.map((r) => r.id);
+  for (let i = 0; i < ids.length; i += 500) {
+    const part = ids.slice(i, i + 500);
+    await db.delete(tasks).where(inArray(tasks.leadId, part));
+    await db.update(leads).set({ ownerId: null, drawnOn: '', followUpStartedOn: '', updatedAt: now }).where(inArray(leads.id, part));
+  }
+  const r = await allocateCompanies(db, now);
+  return r ? { takenBack: ids.length, given: r.given } : null;
 }
 
 async function poolLeft(db: Db): Promise<number> {

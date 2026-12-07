@@ -4,13 +4,14 @@ import { adminPage } from '@/lib/access';
 import { PERIODS, periodDays, teamReport, type Period } from '@/lib/team-report';
 import { formatTime } from '@/lib/dates';
 import { PageHeader } from '@/components/page-header';
-import { allocateCompanies, COMPANIES_PER_DAY, COMPANY_SHEET_SOURCE, sheetStats } from '@/lib/company-sheet';
-import { leads } from '@/lib/db/schema';
+import { allocateCompanies, COMPANY_SHEET_SOURCE, sheetStats } from '@/lib/company-sheet';
+import { leads, users } from '@/lib/db/schema';
+import { MANUFACTURING } from '@/lib/db/seed';
 import { and, eq, sql } from 'drizzle-orm';
 import { istDay } from '@/lib/tasks';
 import { CA_PER_ASSOCIATE, caPausedUntil, getCaDraw, runCaDraw } from '@/lib/ca-sheet';
 import { googleCredentials } from '@/lib/google-sheet';
-import { giveCompaniesNowAction, setCaPauseAction } from '@/app/team-actions';
+import { giveCompaniesNowAction, redistributeTodayAction, saveCompanyQuotaAction, setCaPauseAction } from '@/app/team-actions';
 
 const hours = (m: number) => (m ? `${Math.floor(m / 60)}h ${String(Math.round(m % 60)).padStart(2, '0')}m` : '—');
 const rate = (r: number | null) => (r === null ? '—' : `${r}%`);
@@ -28,12 +29,19 @@ export default async function TeamPage({ searchParams }: PageProps<'/team'>) {
   const caDraw = await getCaDraw(db);
   const caPause = await caPausedUntil(db);
   const today = istDay();
-  const [{ people, attendance }, sheet, givenRows] = await Promise.all([
+  const [{ people, attendance }, sheet, givenRows, userRows] = await Promise.all([
     teamReport(db, from, to),
     sheetStats(db),
-    db.select({ owner: leads.ownerId, n: sql<number>`count(*)::int` }).from(leads).where(and(eq(leads.source, COMPANY_SHEET_SOURCE), eq(leads.drawnOn, today))).groupBy(leads.ownerId),
+    db.select({ owner: leads.ownerId, segment: leads.segment, n: sql<number>`count(*)::int` }).from(leads).where(and(eq(leads.source, COMPANY_SHEET_SOURCE), eq(leads.drawnOn, today))).groupBy(leads.ownerId, leads.segment),
+    db.select().from(users).where(eq(users.role, 'bda')),
   ]);
-  const given = new Map(givenRows.map((r) => [r.owner, r.n]));
+  const given = new Map<number, { m: number; l: number }>();
+  for (const r of givenRows) {
+    const g = given.get(r.owner!) ?? { m: 0, l: 0 };
+    if (r.segment === MANUFACTURING) g.m += r.n; else g.l += r.n;
+    given.set(r.owner!, g);
+  }
+  const quotas = new Map(userRows.map((u) => [u.id, u.drawManufacturing == null && u.drawLogistics == null ? { manufacturing: 50, logistics: 0 } : { manufacturing: u.drawManufacturing ?? 0, logistics: u.drawLogistics ?? 0 }]));
   const totals = people.reduce(
     (t, p) => ({ companies: t.companies + p.companiesDone, attempts: t.attempts + p.callAttempts, connected: t.connected + p.connected, meetings: t.meetings + p.meetings, won: t.won + p.won }),
     { companies: 0, attempts: 0, connected: 0, meetings: 0, won: 0 },
@@ -80,28 +88,51 @@ export default async function TeamPage({ searchParams }: PageProps<'/team'>) {
           <div>
             <h2 className="text-sm font-semibold">Companies from the company sheet</h2>
             <p className="text-xs text-muted">
-              Every working day each active associate is given {COMPANIES_PER_DAY} companies from the sheet, in order, when Today is first opened. Companies not given out carry forward to the next working day.
+              Every working day each active associate is given their daily numbers (50 in all: Manufacturing and 3PL & Logistics) from the sheet, in order, when Today is first opened. Companies not given out carry forward to the next working day.
             </p>
           </div>
-          <form action={giveCompaniesNowAction}>
-            <button className="btn-secondary px-3 py-1.5 text-sm">Give out today&apos;s companies now</button>
-          </form>
+          <div className="flex flex-wrap gap-2">
+            <form action={giveCompaniesNowAction}>
+              <button className="btn-secondary px-3 py-1.5 text-sm">Give out today&apos;s companies now</button>
+            </form>
+            <form action={redistributeTodayAction}>
+              <button className="btn-secondary px-3 py-1.5 text-sm" title="Takes back today's companies nobody has started and deals them again by the daily numbers">Redistribute today&apos;s companies</button>
+            </form>
+          </div>
         </div>
         <p className="mt-3 text-sm text-ink-2">
           <span className="tabular-nums">{sheet.left}</span> of <span className="tabular-nums">{sheet.total}</span> companies still to give out, about <span className="tabular-nums">{sheet.daysLeft}</span> working days at the current team size.
         </p>
         <div className="mt-3 overflow-x-auto">
-          <table className="w-full min-w-[420px] text-sm">
+          <table className="w-full min-w-[640px] text-sm">
             <thead className="text-xs text-ink-2">
-              <tr><th className={th}>Associate</th><th className={th}>Given today</th></tr>
+              <tr><th className={th}>Associate</th><th className={th}>Given today</th><th className={th}>Daily numbers</th></tr>
             </thead>
             <tbody className="divide-y divide-line">
-              {people.map((p) => (
-                <tr key={p.id}>
-                  <td className={`${td} font-medium`}>{p.name}</td>
-                  <td className={td}>{given.get(p.id) ?? 0} <span className="text-xs text-muted">of {COMPANIES_PER_DAY}</span></td>
-                </tr>
-              ))}
+              {people.map((p) => {
+                const q = quotas.get(p.id) ?? { manufacturing: 0, logistics: 0 };
+                const g = given.get(p.id) ?? { m: 0, l: 0 };
+                return (
+                  <tr key={p.id}>
+                    <td className={`${td} font-medium`}>{p.name}</td>
+                    <td className={td}>
+                      {g.m + g.l} <span className="text-xs text-muted">({g.m} of {q.manufacturing} Manufacturing, {g.l} of {q.logistics} 3PL)</span>
+                    </td>
+                    <td className={td}>
+                      <form action={saveCompanyQuotaAction} className="flex items-center gap-1.5">
+                        <input type="hidden" name="userId" value={p.id} />
+                        <label className="sr-only" htmlFor={`m-${p.id}`}>{p.name}: Manufacturing a day</label>
+                        <input id={`m-${p.id}`} name="manufacturing" type="number" min={0} max={200} defaultValue={q.manufacturing} className="field h-8 w-16 py-1 text-sm" />
+                        <span className="text-xs text-muted">Mfg +</span>
+                        <label className="sr-only" htmlFor={`l-${p.id}`}>{p.name}: 3PL a day</label>
+                        <input id={`l-${p.id}`} name="logistics" type="number" min={0} max={200} defaultValue={q.logistics} className="field h-8 w-16 py-1 text-sm" />
+                        <span className="text-xs text-muted">3PL</span>
+                        <button className="btn-secondary px-2 py-1 text-xs">Save</button>
+                      </form>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -115,7 +146,7 @@ export default async function TeamPage({ searchParams }: PageProps<'/team'>) {
         <form action={setCaPauseAction} className="mt-3 flex flex-wrap items-center gap-2 text-sm">
           {caPause ? (
             <>
-              <span className="font-medium text-warning-ink">Paused: no new CA firms are given until {caPause}.</span>
+              <span className="font-medium text-warning-ink">{caPause === '9999-12-31' ? 'Paused: no new CA firms are given until you resume.' : `Paused: no new CA firms are given until ${caPause}.`}</span>
               <button className="btn-secondary">Resume now</button>
             </>
           ) : (
@@ -123,6 +154,7 @@ export default async function TeamPage({ searchParams }: PageProps<'/team'>) {
               <label htmlFor="ca-pause" className="text-ink-2">Pause new CA firms until</label>
               <input id="ca-pause" type="date" name="until" required min={istDay()} className="field h-9 w-auto py-1.5" />
               <button className="btn-secondary">Pause</button>
+              <button name="indefinitely" value="1" formNoValidate className="btn-secondary">Pause until I resume</button>
               <span className="text-xs text-muted">They are given again from that day. CA firms already given keep their steps.</span>
             </>
           )}
