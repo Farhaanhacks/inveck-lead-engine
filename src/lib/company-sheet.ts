@@ -1,6 +1,6 @@
 import { and, asc, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
 import type { Db } from './db';
-import { clients, icps, leads, tasks, users } from './db/schema';
+import { activities, clients, icps, leads, people as peopleTable, tasks, users } from './db/schema';
 import { KnownBranches } from './branches';
 import { defaultProduct, listIcps } from './config';
 import { LOGISTICS, MANUFACTURING } from './db/seed';
@@ -24,6 +24,12 @@ export type SheetCompany = { company: string; category: string; website: string;
 
 const clean = (v: string | undefined) => (v ?? '').replace(/\s+/g, ' ').trim();
 
+/** A headcount as a number: "725", or the low end of a range as Zintlr writes it ("201-500" is 201, "1k-5k" is 1000, "10k+" is 10000). */
+export function headcountOf(text: string): number {
+  const m = text.toLowerCase().replace(/,/g, '').match(/^(\d+(?:\.\d+)?)\s*(k?)/);
+  return m ? Math.round(Number(m[1]) * (m[2] ? 1000 : 1)) : NaN;
+}
+
 /** The rows of an uploaded file: an Excel workbook (.xlsx) or a CSV. */
 export function readSheetFile(name: string, bytes: Uint8Array): string[][] {
   const isZip = bytes[0] === 0x50 && bytes[1] === 0x4b;
@@ -36,7 +42,9 @@ export function readSheetFile(name: string, bytes: Uint8Array): string[][] {
 export function parseCompanySheet(rows: string[][]): { companies: SheetCompany[]; error: string } {
   const head = (rows[0] ?? []).map((h) => clean(h).toLowerCase());
   const at = (re: RegExp) => head.findIndex((h) => re.test(h));
-  const [company, category, website, location, headcount] = [/^(company|firm|company name|name)$/, /^(category|segment|icp|type)$/, /^(website|domain|url)$/, /^(location|city)$/, /^headcount|employees/].map(at);
+  const [company, categoryNamed, website, location, headcount] = [/^(company|firm|company name|name)$/, /^(category|segment|icp|type)$/, /^(website|domain|url)$/, /^(location|city)$/, /^headcount|^employees/].map(at);
+  // A first column with no heading (as in the Zintlr export) holds the category.
+  const category = categoryNamed >= 0 ? categoryNamed : head[0] === '' ? 0 : -1;
   if (company < 0) return { companies: [], error: 'No "Company" column in the first row.' };
   if (category < 0) return { companies: [], error: 'No "Category" column in the first row (Manufacturing or 3PL).' };
   const seen = new Set<string>();
@@ -45,7 +53,7 @@ export function parseCompanySheet(rows: string[][]): { companies: SheetCompany[]
     const name = clean(r[company]);
     if (!name || seen.has(name.toLowerCase())) continue;
     seen.add(name.toLowerCase());
-    const count = Number(clean(r[headcount]).replace(/,/g, ''));
+    const count = headcountOf(clean(r[headcount]));
     companies.push({
       company: name,
       category: clean(r[category]),
@@ -64,6 +72,19 @@ export function segmentFor(category: string, segments: string[]): string {
   if (/3pl|logistic|warehous/.test(c)) return find(/3pl|logistic/, LOGISTICS);
   if (/manufactur/.test(c)) return find(/manufactur/, MANUFACTURING);
   return segments.find((s) => normSegment(s) === normSegment(category)) ?? category;
+}
+
+/** Removes the companies from an earlier sheet that nobody has been given yet (companies already given out stay with their owners). */
+export async function clearWaitingCompanies(db: Db): Promise<number> {
+  const waiting = await db.select({ id: leads.id }).from(leads).where(and(eq(leads.source, COMPANY_SHEET_SOURCE), isNull(leads.ownerId)));
+  const ids = waiting.map((r) => r.id);
+  for (let i = 0; i < ids.length; i += 500) {
+    const part = ids.slice(i, i + 500);
+    await db.delete(peopleTable).where(inArray(peopleTable.leadId, part));
+    await db.delete(activities).where(inArray(activities.leadId, part));
+    await db.delete(leads).where(inArray(leads.id, part));
+  }
+  return ids.length;
 }
 
 /**

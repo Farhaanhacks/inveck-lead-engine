@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { and, eq, isNull } from 'drizzle-orm';
 import { getDb, resetDbForTests, type Db } from '@/lib/db';
 import { clients, leads, tasks, users } from '@/lib/db/schema';
-import { allocateCompanies, COMPANY_SHEET_SOURCE, importCompanySheet, parseCompanySheet, readSheetFile, redistributeToday, segmentFor, sheetStats, type SheetCompany } from '@/lib/company-sheet';
+import { allocateCompanies, clearWaitingCompanies, COMPANY_SHEET_SOURCE, headcountOf, importCompanySheet, parseCompanySheet, readSheetFile, redistributeToday, segmentFor, sheetStats, type SheetCompany } from '@/lib/company-sheet';
 import { ensureSequences } from '@/lib/tasks';
 
 let db: Db;
@@ -45,6 +45,24 @@ describe('reading the sheet', () => {
     expect(segmentFor('3PL', ['Manufacturing', '3PL & Logistics'])).toBe('3PL & Logistics');
     expect(segmentFor('Manufacturing', ['Manufacturing', '3PL & Logistics'])).toBe('Manufacturing');
     expect(segmentFor('Pharma', ['Manufacturing'])).toBe('Pharma');
+  });
+});
+
+describe('the Zintlr export format', () => {
+  it('takes the category from the first column with no heading, and reads headcount ranges', () => {
+    const r = parseCompanySheet([[' ', 'Company', 'Website', 'Location', 'Industry', 'Employees'], ['Manufacturing', 'Wonder Cement Ltd.', 'wondercement.com', 'Udaipur, Rajasthan', 'x', '1k-5k'], ['Manufacturing', 'Small Co', '', 'Pune, Maharashtra', 'x', '201-500']]);
+    expect(r.error).toBe('');
+    expect(r.companies.map((c) => [c.company, c.category, c.city, c.headcount])).toEqual([['Wonder Cement Ltd.', 'Manufacturing', 'Udaipur', 1000], ['Small Co', 'Manufacturing', 'Pune', 201]]);
+    expect(['725', '1,200', '10k+', '5k-10k', '', 'n/a'].map((t) => headcountOf(t))).toEqual([725, 1200, 10000, 5000, NaN, NaN]);
+  });
+
+  it('replacing the sheet removes only the companies nobody has been given', async () => {
+    await importCompanySheet(db, [company(1, 'Manufacturing'), company(2, 'Manufacturing')]);
+    const [first] = await db.select().from(leads).orderBy(leads.id);
+    const [u] = await db.select().from(users);
+    await db.update(leads).set({ ownerId: u.id }).where(eq(leads.id, first.id));
+    expect(await clearWaitingCompanies(db)).toBe(1);
+    expect(await importCompanySheet(db, [company(1, 'Manufacturing'), company(3, 'Manufacturing')])).toEqual({ added: 1, skipped: 1 });
   });
 });
 

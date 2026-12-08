@@ -465,7 +465,7 @@ function CompanyCard({
         <div className="min-w-0">
           <Link href={`/leads/${lead.id}`} className="text-base font-semibold hover:underline">{lead.company}</Link>
           {lead.city && <span className="ml-1.5 text-sm text-muted">{lead.city}</span>}
-          {lead.headcount ? <span className="ml-1.5 text-xs text-muted">· {lead.headcount} people</span> : null}
+          {lead.headcount ? <span className="ml-1.5 text-xs text-muted">· {lead.headcount}+ people</span> : null}
           {group.priority && <span className="ml-2 rounded bg-warning-soft px-1.5 py-0.5 text-[11px] font-medium text-warning-ink">Callback</span>}
           <span className="ml-2 rounded-full bg-accent-soft px-2 py-0.5 text-xs font-medium text-accent">{roundLabel(group.round)}</span>
           <span className={`ml-1.5 rounded-full px-2 py-0.5 text-xs tabular-nums ${ticked === total && total > 0 ? 'bg-good-soft text-good-ink' : 'bg-neutral-soft text-ink-2'}`}>{ticked} of {total} done</span>
@@ -476,6 +476,16 @@ function CompanyCard({
           </div>
           <Reach lead={lead} emails={emails} />
           <SavedRemarks lead={lead} />
+          {(lead.contactName || primaryId > 0) && (
+            <LinkedinTracker
+              key={`li-${lead.id}-${primaryId}`}
+              leadId={lead.id}
+              personId={primaryId}
+              initialStatus={linkedin.get(primaryId)?.status ?? statusFromOutcome(lead.linkedinOutcome)}
+              initialRemarks={linkedin.get(primaryId)?.remarks ?? ''}
+              readOnly={readOnly}
+            />
+          )}
           {!readOnly && <EditContact lead={lead} others={others} />}
           {others.filter((p) => !p.passedAt).length > 0 && (
             <div className="mt-2 rounded-md border border-line bg-surface-2 px-3 py-2">
@@ -485,7 +495,8 @@ function CompanyCard({
                   .filter((p) => !p.passedAt)
                   .slice(0, 6)
                   .map((p) => (
-                    <li key={p.id} className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                    <li key={p.id} className="text-xs">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                       <span className="font-medium text-ink">{p.name}</span>
                       {['P1', 'P2', 'P3'].includes(p.tier) && <TierBadge tier={p.tier as Tier} />}
                       {p.title && <span className="text-muted">{p.title}</span>}
@@ -500,6 +511,10 @@ function CompanyCard({
                           <button className="text-accent hover:underline">Make main contact</button>
                         </form>
                       )}
+                    </div>
+                    {p.name !== 'Other number' && p.name !== 'Other email' && (
+                      <LinkedinTracker key={`li-${lead.id}-${p.id}`} leadId={lead.id} personId={p.id} initialStatus={linkedin.get(p.id)?.status ?? 'not_started'} initialRemarks={linkedin.get(p.id)?.remarks ?? ''} readOnly={readOnly} />
+                    )}
                     </li>
                   ))}
               </ul>
@@ -513,19 +528,6 @@ function CompanyCard({
             <Step key={r.open.task.id} item={r.open} bda={bda} readOnly={readOnly} linkedinFull={linkedinFull} askPhone={r.kind === phoneRow} emails={sendTo} mail={mail} whatsapp={whatsapp} />
           ) : (
             <DoneStep key={r.done!.id} task={r.done!} readOnly={readOnly} />
-          ),
-          // The main contact's LinkedIn status, right under the LinkedIn to-do (until set here, what the lead's tracker already says).
-          r.kind === 'linkedin' && (lead.contactName || primaryId > 0) && (
-            <li key={`li-${lead.id}-${r.open?.task.id ?? r.done?.id}`} className="py-2 pl-[11rem]">
-              <LinkedinTracker
-                key={`li-${lead.id}-${primaryId}`}
-                leadId={lead.id}
-                personId={primaryId}
-                initialStatus={linkedin.get(primaryId)?.status ?? statusFromOutcome(lead.linkedinOutcome)}
-                initialRemarks={linkedin.get(primaryId)?.remarks ?? ''}
-                readOnly={readOnly}
-              />
-            </li>
           ),
         ])}
       </ul>

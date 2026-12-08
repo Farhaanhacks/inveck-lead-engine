@@ -3,7 +3,7 @@
 import { revalidatePath } from 'next/cache';
 import { getDb } from '@/lib/db';
 import { requireAdmin } from '@/lib/access';
-import { allocateCompanies, importCompanySheet, parseCompanySheet, readSheetFile } from '@/lib/company-sheet';
+import { allocateCompanies, clearWaitingCompanies, importCompanySheet, parseCompanySheet, readSheetFile } from '@/lib/company-sheet';
 
 const MAX_BYTES = 10_000_000;
 
@@ -21,12 +21,15 @@ export async function uploadCompanySheetAction(_prev: { ok: boolean; message: st
   }
   if (parsed.error) return { ok: false, message: parsed.error };
   const db = await getDb();
+  // Replacing an earlier sheet: what it still has waiting (never given to anyone) goes first, so the same companies can come in again from this one.
+  const removed = form.get('replace') === 'on' ? await clearWaitingCompanies(db) : 0;
   const { added, skipped } = await importCompanySheet(db, parsed.companies);
   const today = await allocateCompanies(db);
   for (const p of ['/settings', '/today', '/leads', '/tracker', '/team']) revalidatePath(p);
   return {
     ok: true,
     message:
+      (removed ? `${removed} waiting companies of the earlier sheet removed. ` : '') +
       `${added} ${added === 1 ? 'company' : 'companies'} added${skipped ? `, ${skipped} skipped (already a lead or a client)` : ''}.` +
       (today ? ` ${today.given} given out for today; ${today.left} waiting for the next working days.` : ' Today is not a working day: the first companies are given on the next one.'),
   };
