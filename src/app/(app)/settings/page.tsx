@@ -6,7 +6,7 @@ import { adminPage } from '@/lib/access';
 import { getHolidays } from '@/lib/holidays';
 import { googleCredentials } from '@/lib/google-sheet';
 import { addHolidayAction, removeHolidayAction } from '@/app/actions';
-import { formatDate } from '@/lib/dates';
+import { formatDate, formatDateTime } from '@/lib/dates';
 import { istDay } from '@/lib/tasks';
 import { lastSyncReport, rotationView, INBOUND_SHEET_ID, INBOUND_SHEET_TAB } from '@/lib/inbound-demo';
 import { syncInboundDemosAction } from '@/app/inbound-demo-actions';
@@ -102,7 +102,7 @@ export default async function SettingsPage() {
             )}
             {demoSync ? (
               <div className="mt-3 space-y-2 text-xs">
-                <p className="text-muted">Last sync {formatDate(new Date(demoSync.at))}: {demoSync.read} rows read, {demoSync.created} new leads, {demoSync.meetings} Teams meetings, {demoSync.merged} repeat submissions.</p>
+                <p className="text-muted">Last sync {formatDateTime(new Date(demoSync.at))}: {demoSync.read} rows read, {demoSync.created} new leads, {demoSync.meetings} Teams meetings, {demoSync.merged} repeat submissions.</p>
                 {demoSync.error && <p className="text-critical-ink">{demoSync.error}</p>}
                 {demoSync.mismatches.map((m) => <p key={m.rotationName} className="text-warning-ink"><span className="font-medium">{m.rotationName}:</span> {m.problem}</p>)}
                 {demoSync.blocked.length > 0 && (
