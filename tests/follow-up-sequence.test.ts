@@ -5,12 +5,13 @@ import { activities, followupRules, leads, people, settings, tasks, users } from
 import { ensureSequences, istDay, loadTodayTasks } from '@/lib/tasks';
 import {
   followUpDates,
+  followUpPlan,
   hasConnectedCall,
   JUNK_REASON,
   rescheduleFollowUps,
   restoreLead,
   sequenceComplete,
-  startFollowUpSequence,
+  advanceFollowUps,
 } from '@/lib/follow-up-sequence';
 import { reconcileFollowUps } from '@/lib/follow-up-reconcile';
 import { getHolidays, saveHolidays } from '@/lib/holidays';
@@ -63,7 +64,7 @@ describe('the dates: every other working day', () => {
   it('a call on a Friday plans the rounds from that day, in India time', async () => {
     const l = await mk();
     // Friday 25 Sep 2026, 10:30 in India.
-    const dates = await startFollowUpSequence(db, l.id, new Date('2026-09-25T05:00:00Z'));
+    const dates = await advanceFollowUps(db, l.id, 0, new Date('2026-09-25T05:00:00Z'));
     expect(dates).toEqual(['2026-09-29', '2026-10-01', '2026-10-05', '2026-10-07', '2026-10-09']);
     const made = await rounds(l.id);
     expect(made).toHaveLength(15);
@@ -257,7 +258,7 @@ describe('after Follow-up 5: Deleted (junk), nothing erased', () => {
 
   it('a cancelled (bulk ticked-off) step is not a completed one', async () => {
     const l = await mk();
-    await startFollowUpSequence(db, l.id);
+    await db.insert(tasks).values(followUpPlan(today()).map((t) => ({ ...t, leadId: l.id, ownerId: me.id })));
     await db.update(tasks).set({ doneAt: new Date(), outcome: 'sent' }).where(and(eq(tasks.leadId, l.id), gt(tasks.followUpRound, 0)));
     expect(await sequenceComplete(db, l.id)).toBe(true);
     const [one] = await rounds(l.id);
@@ -275,7 +276,7 @@ describe('after Follow-up 5: Deleted (junk), nothing erased', () => {
     expect(await restoreLead(db, l.id, 'Puja')).toBe(true);
     const back = await leadOf(l.id);
     expect(back).toMatchObject({ status: 'Contacted', deletedReason: '', deletedAt: null });
-    expect(await startFollowUpSequence(db, l.id)).toBeNull();
+    expect(await advanceFollowUps(db, l.id, 0)).toBeNull();
     expect(await rounds(l.id)).toHaveLength(15);
   });
 
@@ -295,7 +296,7 @@ describe('after Follow-up 5: Deleted (junk), nothing erased', () => {
 describe('holidays', () => {
   it('a holiday moves the open rounds to the next working days; done steps stay', async () => {
     const l = await mk();
-    await startFollowUpSequence(db, l.id, new Date('2026-09-25T05:00:00Z'));
+    await advanceFollowUps(db, l.id, 0, new Date('2026-09-25T05:00:00Z'));
     const [done] = (await rounds(l.id)).filter((t) => t.followUpRound === 1);
     await db.update(tasks).set({ doneAt: new Date(), outcome: 'sent' }).where(eq(tasks.id, done.id));
     await saveHolidays(db, ['2026-10-01']);
@@ -459,7 +460,7 @@ describe('a positive outcome', () => {
 
   it.each(positives)('%s ends the follow-ups, saved from the Tracker: open rounds cancelled, off the list, nothing scheduled again; first-day steps stay', async (_label, fields) => {
     const { completeTaskAction, updateTrackerFieldAction } = await import('@/app/team-actions');
-    const { startFollowUpSequence } = await import('@/lib/follow-up-sequence');
+    const { advanceFollowUps } = await import('@/lib/follow-up-sequence');
     const l = await mk({ contactPhone: '9800000001' });
     await completeTaskAction(form({ id: (await dayOne(l.id, 'call')).id, outcome: 'no_answer' }));
     expect(await rounds(l.id)).toHaveLength(15);
@@ -468,7 +469,7 @@ describe('a positive outcome', () => {
     expect((await openTasks(l.id)).filter((t) => t.followUpRound > 0)).toEqual([]);
     expect((await openTasks(l.id)).filter((t) => t.followUpRound === 0).length).toBeGreaterThan(0);
     expect((await loadFunnel(db, me.id, today())).some((c) => c.lead.id === l.id)).toBe(false);
-    expect(await startFollowUpSequence(db, l.id)).toBeNull();
+    expect(await advanceFollowUps(db, l.id, 0)).toBeNull();
   });
 
   it('is never scheduled for in the first place: no sequence starts for a lead that already has one', async () => {

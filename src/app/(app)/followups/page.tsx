@@ -204,7 +204,7 @@ export default async function FollowUpsPage({ searchParams }: PageProps<'/follow
           <div className="text-xs text-muted">Lost</div>
           <div className="mt-1 text-2xl font-semibold tabular-nums">{lost}</div>
         </div>
-        <Link href="/leads?status=Deleted" className="card p-3 hover:bg-surface-2" title="Junk: five unanswered follow-up rounds. Open to restore.">
+        <Link href="/leads?status=Deleted" className="card p-3 hover:bg-surface-2" title="No answer after every follow-up was done. Open to restore.">
           <div className="text-xs text-muted">Deleted</div>
           <div className="mt-1 text-2xl font-semibold tabular-nums">{deleted}</div>
         </Link>

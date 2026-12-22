@@ -136,7 +136,7 @@ describe('giving out the companies', () => {
 });
 
 describe('what a given company brings to Today', () => {
-  it('three working days of call, WhatsApp and email (no LinkedIn), planned at once, with no contact needed', async () => {
+  it('Day 1 only: a call, WhatsApp and email (no LinkedIn), with no contact needed; follow-ups wait until it is worked', async () => {
     await importCompanySheet(db, [company(1)]);
     const [owner] = await db.select().from(users).where(eq(users.role, 'bda'));
     await db.update(leads).set({ ownerId: owner.id }).where(eq(leads.source, COMPANY_SHEET_SOURCE));
@@ -144,11 +144,9 @@ describe('what a given company brings to Today', () => {
     const plan = (await db.select().from(tasks).orderBy(tasks.id)).map((t) => `${t.dueDate} ${t.step} ${t.kind}`);
     expect(plan).toEqual([
       '2026-12-11 Day 1 call', '2026-12-11 Day 1 whatsapp', '2026-12-11 Day 1 email',
-      '2026-12-14 Follow-up 1 call', '2026-12-14 Follow-up 1 whatsapp', '2026-12-14 Follow-up 1 email',
-      '2026-12-15 Follow-up 2 call', '2026-12-15 Follow-up 2 whatsapp', '2026-12-15 Follow-up 2 email',
     ]);
-    expect((await db.select().from(leads))[0].followUpStartedOn).toBe('2026-12-11');
+    expect((await db.select().from(leads))[0].followUpStartedOn).toBe('');
     expect(await ensureSequences(db, '2026-12-11')).toBe(0);
-    expect(await db.select().from(tasks)).toHaveLength(9);
+    expect(await db.select().from(tasks)).toHaveLength(3);
   });
 });

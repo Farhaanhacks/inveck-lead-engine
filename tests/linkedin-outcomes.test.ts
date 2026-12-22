@@ -6,7 +6,7 @@ import { SCHEMA_STATEMENTS } from '@/lib/db/migrate';
 import { activities, leads, tasks, users } from '@/lib/db/schema';
 import { ensureSequences, istDay, loadTodayTasks } from '@/lib/tasks';
 import { loadFunnel } from '@/lib/followups';
-import { followUpsDue, startFollowUpSequence } from '@/lib/follow-up-sequence';
+import { followUpsDue, advanceFollowUps } from '@/lib/follow-up-sequence';
 import { LI_NEGATIVE, LI_NEUTRAL, LI_NOT_ACTIVE, LI_POSITIVE, LI_REPLIED_LEGACY } from '@/lib/linkedin-outcomes';
 import { statusFromOutcome } from '@/lib/linkedin-activity';
 import { cleanMedium, cleanOutcome, LINKEDIN_FILTER_OUTCOMES, LINKEDIN_OUTCOMES, loadTracker, matchesOutcome, OUTCOMES_BY_MEDIUM, CALL_FEEDBACK, MAIL_OUTCOMES, inDayRange } from '@/lib/tracker';
@@ -98,7 +98,7 @@ describe('what each response does to follow-ups', () => {
   it('Negative: nothing is scheduled for it afterwards, by any route', async () => {
     const withNoSteps = await lead({ status: 'Approved', contactName: 'Asha', linkedinOutcome: LI_NEGATIVE });
     const noContact = await lead({ company: 'Nobody Ltd', status: 'Approved', contactName: '', linkedinOutcome: LI_NEGATIVE });
-    expect(await startFollowUpSequence(db, withNoSteps.id)).toBeNull();
+    expect(await advanceFollowUps(db, withNoSteps.id, 0)).toBeNull();
     await ensureSequences(db, istDay());
     expect(await open(withNoSteps.id)).toEqual([]);
     expect(await open(noContact.id)).toEqual([]);

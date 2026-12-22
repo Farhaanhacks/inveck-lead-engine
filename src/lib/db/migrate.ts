@@ -731,6 +731,23 @@ export const SCHEMA_STATEMENTS = [
   `UPDATE followup_rules SET rounds = 2, spacing_days = 1 WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'threeDayFollowUpV1')
    AND icp_id NOT IN (SELECT id FROM icps WHERE segment ~* '\\m(ca|chartered|audit|accountant)')`,
   `INSERT INTO settings (key, value) SELECT 'threeDayFollowUpV1', jsonb_build_object('at', now()) ON CONFLICT (key) DO NOTHING`,
+  // A company moves on only when it is really worked, one stage at a time (see advanceFollowUps). Once, for what was planned the old way:
+  // companies that went to Deleted since the three-day follow-ups with nobody ever having called or written come back,
+  `UPDATE leads l SET status = CASE WHEN l.status_before_delete = '' THEN 'Approved' ELSE l.status_before_delete END, status_before_delete = '', deleted_reason = '', deleted_at = NULL, follow_up_started_on = 'restore', updated_at = now()
+   WHERE l.status = 'Deleted' AND l.deleted_reason LIKE 'Junk/Waste:%' AND l.deleted_at >= (SELECT (value->>'at')::timestamptz FROM settings WHERE key = 'threeDayFollowUpV1') AND l.segment !~* '\\m(ca|chartered|audit|accountant)' AND NOT EXISTS (SELECT 1 FROM tasks d WHERE d.lead_id = l.id AND d.outcome IN ('connected', 'no_answer', 'busy', 'wrong_number', 'sent', 'done', 'accepted', 'no_contact')) AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'touchFollowUpsV1')`,
+  // companies nobody has worked are back on Day 1 (its steps open again if they had only been skipped), without follow-ups,
+  `UPDATE tasks t SET done_at = NULL, outcome = '' FROM leads l
+   WHERE t.lead_id = l.id AND t.step = 'Day 1' AND t.outcome IN ('skipped', 'closed') AND l.status IN ('Approved', 'Contacted') AND (l.follow_up_started_on = 'restore' OR EXISTS (SELECT 1 FROM tasks o WHERE o.lead_id = l.id AND o.follow_up_round > 0 AND o.done_at IS NULL))
+     AND NOT EXISTS (SELECT 1 FROM tasks z WHERE z.lead_id = l.id AND z.follow_up_round = 0 AND z.done_at IS NULL) AND l.segment !~* '\\m(ca|chartered|audit|accountant)' AND NOT EXISTS (SELECT 1 FROM tasks d WHERE d.lead_id = l.id AND d.outcome IN ('connected', 'no_answer', 'busy', 'wrong_number', 'sent', 'done', 'accepted', 'no_contact')) AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'touchFollowUpsV1')`,
+  `UPDATE leads l SET follow_up_started_on = 'restore' WHERE l.status IN ('Approved', 'Contacted') AND EXISTS (SELECT 1 FROM tasks o WHERE o.lead_id = l.id AND o.follow_up_round > 0 AND o.done_at IS NULL) AND l.segment !~* '\\m(ca|chartered|audit|accountant)' AND NOT EXISTS (SELECT 1 FROM tasks d WHERE d.lead_id = l.id AND d.outcome IN ('connected', 'no_answer', 'busy', 'wrong_number', 'sent', 'done', 'accepted', 'no_contact')) AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'touchFollowUpsV1')`,
+  `DELETE FROM tasks t USING leads l WHERE t.lead_id = l.id AND t.follow_up_round > 0 AND l.follow_up_started_on = 'restore' AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'touchFollowUpsV1')`,
+  `UPDATE leads SET follow_up_started_on = '' WHERE follow_up_started_on = 'restore' AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'touchFollowUpsV1')`,
+  // and for the others, only the round after the last one worked (or the first one still open) stays planned.
+  `DELETE FROM tasks t USING leads l
+   WHERE t.lead_id = l.id AND t.done_at IS NULL AND l.status IN ('Approved', 'Contacted') AND l.segment !~* '\\m(ca|chartered|audit|accountant)' AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'touchFollowUpsV1')
+     AND t.follow_up_round > 1 + (SELECT coalesce(max(d.follow_up_round), 0) FROM tasks d WHERE d.lead_id = l.id AND d.outcome IN ('connected', 'no_answer', 'busy', 'wrong_number', 'sent', 'done', 'accepted', 'no_contact'))
+     AND t.follow_up_round > (SELECT min(o.follow_up_round) FROM tasks o WHERE o.lead_id = l.id AND o.follow_up_round > 0 AND o.done_at IS NULL)`,
+  `INSERT INTO settings (key, value) SELECT 'touchFollowUpsV1', jsonb_build_object('at', now()) ON CONFLICT (key) DO NOTHING`,
   // Each extra contact at a company has its own call, mail and LinkedIn status and remarks in the Tracker.
   ...['call_status', 'call_feedback', 'call_remark', 'mail_outcome', 'linkedin_outcome', 'remark'].map((c) => `ALTER TABLE people ADD COLUMN IF NOT EXISTS ${c} TEXT NOT NULL DEFAULT ''`),
   // Daily numbers from the company sheet (set once; changeable on the Team page): Puja and Anchal 50 Manufacturing each, Parimal and Anuradha 35 Manufacturing + 15 3PL each.

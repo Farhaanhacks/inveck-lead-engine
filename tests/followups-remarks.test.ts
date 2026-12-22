@@ -58,8 +58,8 @@ describe('what a follow-up card knows', () => {
   it('a remark saved earlier is still the same text after the lead moves into the follow-ups (nothing is overwritten)', async () => {
     const [l] = await db.insert(leads).values({ company: 'Early Note Co', segment: 'Manufacturing', status: 'Approved', ownerId: me, remark: 'Met at the expo', callRemark: '' }).returning();
     await task(l.id, 'call', { doneAt: at('2026-11-02T10:00:00Z'), outcome: 'no_answer' });
-    const { startFollowUpSequence } = await import('@/lib/follow-up-sequence');
-    await startFollowUpSequence(db, l.id, at('2026-11-02T10:00:00Z'));
+    const { advanceFollowUps } = await import('@/lib/follow-up-sequence');
+    await advanceFollowUps(db, l.id, 0, at('2026-11-02T10:00:00Z'));
     const card = (await loadFunnel(db, me, istDay())).find((c) => c.lead.id === l.id)!;
     expect(card.lead.remark).toBe('Met at the expo');
     expect(card.lastCall?.outcome).toBe('no_answer');

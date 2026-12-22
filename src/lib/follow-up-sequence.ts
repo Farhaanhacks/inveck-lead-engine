@@ -4,7 +4,7 @@ import { followupRules, leads, settings, tasks, type Lead, type LeadStatus, type
 import { logActivity } from './activity';
 import { formatDate } from './dates';
 import { getHolidays } from './holidays';
-import { addWorkingDays, CA_FALLBACK_STEP, CA_WAITING_STEP, firstWorkingDay, isCaSegment, istDay, type Holidays } from './tasks';
+import { addWorkingDays, CA_FALLBACK_STEP, CA_WAITING_STEP, firstWorkingDay, isCaSegment, istDay, planSequence, REAL_OUTREACH, type Holidays } from './tasks';
 import { defaultProduct, followupRuleFor, listIcps } from './config';
 import { DEFAULT_FOLLOWUP, scheduleFor, type FollowupRule } from './config-rules';
 import { normSegment } from './icp-match';
@@ -63,14 +63,13 @@ export function followUpDates(day1: string, holidays?: Holidays, rule: Pick<Foll
   return scheduleFor(rule, day1, holidays);
 }
 
+/** The steps of one round. */
+const roundSteps = (round: number, dueDate: string) => ROUND_KINDS.map((kind) => ({ kind, step: `Follow-up ${round}`, title: `Follow-up ${round}: ${KIND_LABEL[kind]}`, dueDate, slot: 'day' as const, followUpRound: round }));
+
 /** The tasks of the rounds from `fromRound` on. */
 export function followUpPlan(day1: string, holidays?: Holidays, fromRound = 1, rule: Pick<FollowupRule, 'rounds' | 'spacingDays'> = DEFAULT_FOLLOWUP) {
   const dates = followUpDates(day1, holidays, rule);
-  return dates.flatMap((dueDate, i) =>
-    i + 1 < fromRound
-      ? []
-      : ROUND_KINDS.map((kind) => ({ kind, step: `Follow-up ${i + 1}`, title: `Follow-up ${i + 1}: ${KIND_LABEL[kind]}`, dueDate, slot: 'day' as const, followUpRound: i + 1 })),
-  );
+  return dates.flatMap((dueDate, i) => (i + 1 < fromRound ? [] : roundSteps(i + 1, dueDate)));
 }
 
 /** A call to the current contact has connected: that never starts, and always ends, the sequence. */
@@ -83,26 +82,60 @@ export async function hasConnectedCall(db: Db, lead: Pick<Lead, 'id' | 'contactS
   return rows.some((r) => r.doneAt && (!lead.contactSince || r.doneAt > lead.contactSince));
 }
 
+/** Someone was really reached out to at this stage (0 is Day 1, then the follow-up rounds). A skip or "No contact found" is not. */
+const stageWorked = (rows: Pick<Task, 'followUpRound' | 'outcome'>[], round: number) => rows.some((t) => t.followUpRound === round && (REAL_OUTREACH as readonly string[]).includes(t.outcome));
+
 /**
- * Starts the sequence for a lead whose call has just been saved as no answer, busy or wrong number.
- * Returns the due dates, or null when nothing started: already in it (or finished it, or was stopped
- * by a connected call), no owner, a lead past outreach, or one that has had a connected call.
+ * After a step of stage `round` was logged. A company only moves on when it was really worked, one stage at a time: the next round is
+ * planned from the day this one was worked, never in advance, so days that pass without anyone touching it change nothing.
+ * When every step of the stage was only skipped, the same stage comes back on the next working day.
+ * Returns the due date of what was planned, or null when nothing was: a later stage is already planned, the last round is reached,
+ * the follow-ups have ended (a connected call, a positive or negative outcome, a wrong number, no contact found), or a CA firm.
  */
-export async function startFollowUpSequence(db: Db, leadId: number, now = new Date()): Promise<string[] | null> {
+export async function advanceFollowUps(db: Db, leadId: number, round: number, now = new Date()): Promise<string | null> {
   const [lead] = await db.select().from(leads).where(eq(leads.id, leadId));
   // CA firms have their own three rounds after the LinkedIn request: never this sequence.
-  if (!lead?.ownerId || lead.followUpStartedOn || isCaSegment(lead.segment)) return null;
-  // A positive outcome (call, email or LinkedIn) or a negative LinkedIn response ends the follow-ups for good: nothing is scheduled.
-  if (followUpsEnded(lead)) return null;
-  if (!ENROLLABLE.includes(lead.status) || (await hasConnectedCall(db, lead))) return null;
-  const day1 = istDay(now);
+  if (!lead?.ownerId || isCaSegment(lead.segment) || followUpsEnded(lead)) return null;
+  if (!ENROLLABLE.includes(lead.status) || (await hasConnectedCall(db, lead)) || (await isWrongNumberOut(db, lead))) return null;
+  const rows = await db.select().from(tasks).where(eq(tasks.leadId, leadId));
+  const calls = rows.filter((t) => t.kind === 'call' && t.doneAt && !['closed', 'skipped'].includes(t.outcome)).sort((a, b) => b.doneAt!.getTime() - a.doneAt!.getTime());
+  if (calls[0]?.outcome === 'no_contact') return null;
+  const current = Math.max(0, ...rows.map((t) => t.followUpRound));
+  // The next stage is there already, or the sequence was started and stopped.
+  if (round !== current || (current === 0 && lead.followUpStartedOn)) return null;
+  const today = istDay(now);
   const holidays = await getHolidays(db);
-  const rule = await ruleForLead(db, lead);
-  await db.insert(tasks).values(followUpPlan(day1, holidays, 1, rule).map((t) => ({ ...t, leadId, ownerId: lead.ownerId! })));
-  await db.update(leads).set({ followUpStartedOn: day1, updatedAt: now }).where(eq(leads.id, leadId));
-  const dates = followUpDates(day1, holidays, rule);
-  await logActivity(db, leadId, 'note', `Follow-up sequence started: Follow-up 1 to ${rule.rounds} on ${dates.join(', ')}`);
-  return dates;
+  const add = (list: ReturnType<typeof roundSteps> | ReturnType<typeof planSequence>) => db.insert(tasks).values(list.map((t) => ({ ...t, leadId, ownerId: lead.ownerId!, createdAt: now })));
+
+  if (stageWorked(rows, current)) {
+    const rule = await ruleForLead(db, lead);
+    if (current >= rule.rounds) return null;
+    const due = addWorkingDays(today, rule.spacingDays, holidays);
+    await add(roundSteps(current + 1, due));
+    if (!lead.followUpStartedOn) await db.update(leads).set({ followUpStartedOn: today, updatedAt: now }).where(eq(leads.id, leadId));
+    await logActivity(db, leadId, 'note', `Follow-up ${current + 1} planned for ${due}`);
+    return due;
+  }
+  if (rows.some((t) => !t.doneAt)) return null;
+  const due = addWorkingDays(today, 1, holidays);
+  await add(current === 0 ? planSequence(due, holidays) : roundSteps(current, due));
+  return due;
+}
+
+/** A step was undone: what it had planned goes with it, unless the stage was worked some other way or the planned steps were started. */
+export async function undoAdvance(db: Db, leadId: number, task: Pick<Task, 'followUpRound' | 'outcome' | 'doneAt'>): Promise<void> {
+  const [lead] = await db.select().from(leads).where(eq(leads.id, leadId));
+  if (!lead || isCaSegment(lead.segment) || !task.doneAt) return;
+  const rows = await db.select().from(tasks).where(eq(tasks.leadId, leadId));
+  const planned =
+    task.outcome === 'skipped'
+      ? rows.filter((t) => t.followUpRound === task.followUpRound && !t.priority && t.createdAt.getTime() === task.doneAt!.getTime())
+      : stageWorked(rows, task.followUpRound)
+        ? []
+        : rows.filter((t) => t.followUpRound === task.followUpRound + 1);
+  if (!planned.length || planned.some((t) => t.doneAt)) return;
+  await db.delete(tasks).where(inArray(tasks.id, planned.map((t) => t.id)));
+  if (task.followUpRound === 0 && task.outcome !== 'skipped') await db.update(leads).set({ followUpStartedOn: '' }).where(eq(leads.id, leadId));
 }
 
 /**
@@ -259,11 +292,16 @@ export async function restoreLead(db: Db, leadId: number, by: string, now = new 
   return true;
 }
 
-/** After a round's step is logged: the lead goes to Deleted once all five rounds are complete. */
+/**
+ * After a step is logged: the lead goes to Deleted once every round is complete. Only when Day 1 and each round were really worked
+ * (skipping is not working it) and nothing is left open, so a company nobody touched is never deleted.
+ */
 export async function junkIfComplete(db: Db, leadId: number, now = new Date()): Promise<boolean> {
   const [lead] = await db.select().from(leads).where(eq(leads.id, leadId));
   if (!lead || lead.status === 'Deleted') return false;
   const rule = await ruleForLead(db, lead);
+  const rows = await db.select({ followUpRound: tasks.followUpRound, outcome: tasks.outcome, doneAt: tasks.doneAt }).from(tasks).where(eq(tasks.leadId, leadId));
+  if (rows.some((t) => !t.doneAt) || !Array.from({ length: rule.rounds + 1 }, (_, n) => n).every((n) => stageWorked(rows, n))) return false;
   if (!(await sequenceComplete(db, leadId, rule.rounds)) || (await hasConnectedCall(db, lead))) return false;
   return softDeleteLead(db, leadId, junkReason(rule.rounds), now);
 }
@@ -318,26 +356,17 @@ export async function followUpsDue(db: Db, today = istDay(), limit = 8): Promise
 }
 
 /**
- * Recalculates the dates of every open round after the holidays changed: each lead's Day 1 stays, the
- * holidays now being skipped like a weekend. Done steps never move.
+ * After the holidays changed: an open round that now falls on a day off moves to the next working day. Done steps never move.
  */
 export async function rescheduleFollowUps(db: Db): Promise<number> {
   const holidays = await getHolidays(db);
-  const open = await db
-    .select({ id: tasks.id, leadId: tasks.leadId, round: tasks.followUpRound, dueDate: tasks.dueDate, started: leads.followUpStartedOn, productId: leads.productId, icpId: leads.icpId, segment: leads.segment })
-    .from(tasks)
-    .innerJoin(leads, eq(tasks.leadId, leads.id))
-    .where(and(gt(tasks.followUpRound, 0), isNull(tasks.doneAt)));
+  const open = await db.select({ id: tasks.id, dueDate: tasks.dueDate }).from(tasks).where(and(gt(tasks.followUpRound, 0), isNull(tasks.doneAt)));
   let moved = 0;
-  const rules = new Map<number, FollowupRule>();
   for (const t of open) {
-    if (!t.started) continue;
-    if (!rules.has(t.leadId)) rules.set(t.leadId, await ruleForLead(db, t));
-    const due = followUpDates(t.started, holidays, rules.get(t.leadId))[t.round - 1];
-    if (due && due !== t.dueDate) {
-      await db.update(tasks).set({ dueDate: due }).where(eq(tasks.id, t.id));
-      moved++;
-    }
+    const due = firstWorkingDay(t.dueDate, holidays);
+    if (due === t.dueDate) continue;
+    await db.update(tasks).set({ dueDate: due }).where(eq(tasks.id, t.id));
+    moved++;
   }
   return moved + (await rescheduleCaRounds(db, holidays));
 }

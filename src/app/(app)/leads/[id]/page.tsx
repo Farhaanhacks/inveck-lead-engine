@@ -69,7 +69,7 @@ function FollowUpCard({ lead, rounds }: { lead: Lead; rounds: Task[] }) {
   };
   return (
     <Section title="Follow-up sequence" aside={<span className="rounded-full bg-neutral-soft px-2 py-0.5 text-xs font-medium text-ink-2">Day 1: {formatDate(new Date(`${lead.followUpStartedOn}T12:00:00+05:30`))}</span>}>
-      <p className="mb-3 text-xs text-muted">Two follow-ups, on the next two working days after the first day (weekends and holidays skipped). A connected call stops it; after Follow-up 2 the company is done.</p>
+      <p className="mb-3 text-xs text-muted">Two follow-ups. Each is planned for the next working day once the one before it has been worked; until then the company waits. A connected call stops it; after Follow-up 2 the company is done.</p>
       <ul className="divide-y divide-line text-sm">
         {numbers.map((n) => {
           const s = stateOf(n);

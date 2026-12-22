@@ -11,7 +11,7 @@ import { renderTemplate, SAMPLE_VARS, variablesIn } from '@/lib/config-templates
 import { firstEmailFor } from '@/lib/mail/first-email';
 import { buildWhatsApp } from '@/lib/whatsapp-outreach';
 import { checkPassword } from '@/lib/users';
-import { ruleForLead, startFollowUpSequence } from '@/lib/follow-up-sequence';
+import { ruleForLead, advanceFollowUps } from '@/lib/follow-up-sequence';
 import { istDay } from '@/lib/tasks';
 
 vi.mock('next/cache', () => ({ revalidatePath: () => {} }));
@@ -212,11 +212,11 @@ describe('follow-up rules', () => {
     const puja = await userNamed('Puja');
     const mk = async (company: string) => (await db.insert(leads).values({ company, segment: 'Manufacturing', status: 'Contacted', ownerId: puja.id, productId: p.id, icpId: m.id, contactName: 'A' }).returning())[0];
     const old = await mk('Old Co');
-    await startFollowUpSequence(db, old.id);
+    await advanceFollowUps(db, old.id, 0);
     expect((await db.select().from(tasks).where(eq(tasks.leadId, old.id))).filter((t) => t.kind === 'call')).toHaveLength(5);
     expect((await saveFollowupRule(db, p.id, m.id, { rounds: 3, spacingDays: 3, outcomes: ['no_answer', 'busy'] })).ok).toBe(true);
     const fresh = await mk('New Co');
-    await startFollowUpSequence(db, fresh.id);
+    await advanceFollowUps(db, fresh.id, 0);
     const calls = (await db.select().from(tasks).where(eq(tasks.leadId, fresh.id))).filter((t) => t.kind === 'call');
     expect(calls).toHaveLength(3);
     expect((await ruleForLead(db, fresh)).outcomes).toEqual(['no_answer', 'busy']);

@@ -68,8 +68,8 @@ export function addWorkingDays(day: string, n: number, holidays: Holidays = NO_H
 export type PlannedTask = { kind: TaskKind; step: string; title: string; dueDate: string; slot: 'morning' | 'day' | 'evening'; caRound?: number };
 
 /**
- * The first-contact plan: Day 1, a call, a WhatsApp and an email. The two follow-up days after it are planned with it (see
- * ensureSequences and follow-up-sequence.ts). Every step is planned even without a number or address, so the row shows what is missing.
+ * The first-contact plan: Day 1, a call, a WhatsApp and an email. The follow-ups are planned later, one at a
+ * time, as the company is worked (see advanceFollowUps in follow-up-sequence.ts). Every step is planned even without a number or address, so the row shows what is missing.
  */
 export function planSequence(startDay: string, holidays: Holidays = NO_HOLIDAYS): PlannedTask[] {
   const dueDate = firstWorkingDay(startDay, holidays);
@@ -143,8 +143,8 @@ const SHOWN_ON_TODAY = or(eq(tasks.priority, true), and(notInArray(leads.status,
 
 /**
  * Puts every owned lead on its owner's Today list. Safe to call repeatedly.
- * - A lead with an owner and no plan yet gets its first contact on the next working day (a call, a WhatsApp and an email, Day 1) and
- *   the two days after it (Follow-up 1 and 2): three working days in a row, then it is done. The contact need not be known yet: whoever
+ * - A lead with an owner and no plan yet gets its first contact on the next working day (a call, a WhatsApp and an email, Day 1).
+ *   Each follow-up is planned only once the stage before it has really been worked (see advanceFollowUps). The contact need not be known yet: whoever
  *   works the company adds the person, the number and the email from Today. CA firms have their own flow.
  */
 export async function ensureSequences(db: Db, today = istDay()): Promise<number> {
@@ -164,23 +164,17 @@ export async function ensureSequences(db: Db, today = istDay()): Promise<number>
     .limit(500);
   if (!waiting.length) return 0;
   const holidays = await getHolidays(db);
-  const { followUpPlan, ruleForLead } = await import('./follow-up-sequence');
-  const rules = new Map<string, Awaited<ReturnType<typeof ruleForLead>>>();
   const rows: (typeof tasks.$inferInsert)[] = [];
-  const started: number[] = [];
   for (const l of waiting) {
     if (isCaSegment(l.segment)) {
       rows.push(...planCaSequence(today).map((t) => ({ ...t, leadId: l.id, ownerId: l.ownerId! })));
       continue;
     }
-    const key = `${l.productId}:${l.icpId}:${l.segment}`;
-    if (!rules.has(key)) rules.set(key, await ruleForLead(db, l));
-    const day1 = firstWorkingDay(today, holidays);
-    rows.push(...[...planSequence(today, holidays), ...followUpPlan(day1, holidays, 1, rules.get(key))].map((t) => ({ ...t, leadId: l.id, ownerId: l.ownerId! })));
-    started.push(l.id);
+    // Day 1 only. The follow-up rounds are planned when the company is first worked (see advanceFollowUps), so a company
+    // nobody has touched never moves on, however many days pass.
+    rows.push(...planSequence(today, holidays).map((t) => ({ ...t, leadId: l.id, ownerId: l.ownerId! })));
   }
   for (let i = 0; i < rows.length; i += 500) await db.insert(tasks).values(rows.slice(i, i + 500));
-  for (let i = 0; i < started.length; i += 500) await db.update(leads).set({ followUpStartedOn: firstWorkingDay(today, holidays) }).where(inArray(leads.id, started.slice(i, i + 500)));
   return waiting.length;
 }
 
@@ -350,7 +344,7 @@ async function openStepsFor(db: Db, leadId: number, day: string): Promise<number
  * Someone was actually reached out to: a number dialled, a message or request sent, a request
  * accepted. Not skips, not "No contact found" (nothing to dial).
  */
-const REAL_OUTREACH = [...CALL_ATTEMPT_OUTCOMES, 'sent', 'done', 'accepted'] as const;
+export const REAL_OUTREACH = [...CALL_ATTEMPT_OUTCOMES, 'sent', 'done', 'accepted'] as const;
 
 /** Something was really done for the company that day: a call attempted or a message sent (not only skips). */
 async function workedOn(db: Db, leadId: number, day: string): Promise<boolean> {

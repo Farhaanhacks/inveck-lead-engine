@@ -10,7 +10,7 @@ import { getDb } from '@/lib/db';
 import { attendance, leads, people, sentEmails, tasks, users, type LeadStatus, type Task, type TaskKind } from '@/lib/db/schema';
 import { emailedAlready } from '@/lib/mail/plan';
 import { getHolidays } from '@/lib/holidays';
-import { cancelFollowUpSequence, isJunkReason, isQualifyingOutcome, junkIfComplete, restoreLead, ruleForLeadId, startFollowUpSequence, stopFollowUpsAfterNegativeLinkedin, endSequenceAfterWrongNumber, endFollowUpsAfterPositive } from '@/lib/follow-up-sequence';
+import { cancelFollowUpSequence, isJunkReason, isQualifyingOutcome, junkIfComplete, restoreLead, ruleForLeadId, advanceFollowUps, undoAdvance, stopFollowUpsAfterNegativeLinkedin, endSequenceAfterWrongNumber, endFollowUpsAfterPositive } from '@/lib/follow-up-sequence';
 import { isLinkedinNegative } from '@/lib/linkedin-outcomes';
 import { followUpsEnded, isPositiveLead, POSITIVE_CALL_OUTCOMES } from '@/lib/follow-up-eligibility';
 import { moveAfterOutreach, stageAfterOutreach, undoOutreachStage } from '@/lib/stages';
@@ -229,8 +229,7 @@ export async function completeTaskAction(form: FormData): Promise<TaskResult> {
     const from = await moveAfterOutreach(db, task.leadId, target, now);
     if (from) await db.update(tasks).set({ stageFrom: `${from}>${target}` }).where(eq(tasks.id, task.id));
   }
-  // The follow-up sequence: a call saved as no answer or busy starts it right away; a
-  // connected call stops it (and it never starts for a lead that has had one).
+  // The follow-up sequence: a connected call stops it (and it never starts for a lead that has had one).
   if (task.kind === 'call' && outcome === 'connected') {
     await cancelFollowUpSequence(db, task.leadId, 'a call connected', { now });
     // A positive result (Interested, a demo, a client) also ends a CA firm's rounds and blocks any later scheduling.
@@ -239,9 +238,11 @@ export async function completeTaskAction(form: FormData): Promise<TaskResult> {
   // A wrong number with the Configuration box off (the default) starts no sequence and ends a running one: the lead stays a lead. With
   // the box on it is treated like no answer, by the rule below.
   else if (task.kind === 'call' && outcome === 'wrong_number' && !isQualifyingOutcome('wrong_number', (await ruleForLeadId(db, task.leadId)).outcomes)) await endSequenceAfterWrongNumber(db, task.leadId, now);
-  else if (task.kind === 'call' && isQualifyingOutcome(outcome, (await ruleForLeadId(db, task.leadId)).outcomes)) await startFollowUpSequence(db, task.leadId, now);
-  // The last round done (every step done or skipped): the lead goes to Deleted as junk.
-  if (task.followUpRound > 0) await junkIfComplete(db, task.leadId, now);
+  // Working the company (a call logged, a WhatsApp or email sent; a skip is not working it) is what plans its next follow-up, on the
+  // next working day. Until then nothing moves on and nothing is deleted.
+  await advanceFollowUps(db, task.leadId, task.followUpRound, now);
+  // Every stage worked and nothing left open: the lead goes to Deleted as junk.
+  if (!ca) await junkIfComplete(db, task.leadId, now);
   await markCompanyDay(db, task.leadId, task.ownerId);
   revalidatePath('/today');
   revalidatePath('/followups');
@@ -489,18 +490,11 @@ export async function undoTaskAction(form: FormData) {
     await db.delete(tasks).where(and(eq(tasks.note, `${RETRY_NOTE}${task.id}`), isNull(tasks.doneAt)));
     // and the WhatsApp and email planned alongside it
     await db.delete(tasks).where(and(eq(tasks.leadId, task.leadId), eq(tasks.step, 'Call again'), isNull(tasks.doneAt), gte(tasks.createdAt, task.doneAt)));
-    // The call that started the follow-up sequence is undone: the sequence goes with it, unless a round has been worked.
-    if (task.followUpRound === 0) {
-      const [l] = await db.select({ started: leads.followUpStartedOn }).from(leads).where(eq(leads.id, task.leadId));
-      const rounds = await db.select({ doneAt: tasks.doneAt }).from(tasks).where(and(eq(tasks.leadId, task.leadId), gt(tasks.followUpRound, 0)));
-      if (l?.started === istDay(task.doneAt) && rounds.every((r) => !r.doneAt)) {
-        await db.delete(tasks).where(and(eq(tasks.leadId, task.leadId), gt(tasks.followUpRound, 0)));
-        await db.update(leads).set({ followUpStartedOn: '' }).where(eq(leads.id, task.leadId));
-      }
-    }
   }
+  // The follow-up this step had planned goes with it.
+  await undoAdvance(db, task.leadId, task);
   // Undoing the step that moved the lead to Deleted (the last follow-up round) brings the lead back.
-  if (task.followUpRound > 0) {
+  {
     const [l] = await db.select({ status: leads.status, reason: leads.deletedReason }).from(leads).where(eq(leads.id, task.leadId));
     if (l?.status === 'Deleted' && isJunkReason(l.reason)) await restoreLead(db, task.leadId, user.name);
   }
