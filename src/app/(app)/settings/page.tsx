@@ -10,7 +10,9 @@ import { formatDate, formatDateTime } from '@/lib/dates';
 import { istDay } from '@/lib/tasks';
 import { lastSyncReport, rotationView, INBOUND_SHEET_ID, INBOUND_SHEET_TAB } from '@/lib/inbound-demo';
 import { syncInboundDemosAction } from '@/app/inbound-demo-actions';
+import { TimerKey } from './timer-key';
 import { CompanySheetForm } from './company-sheet-form';
+import { timerKeyMadeAt } from '@/lib/timer-key';
 import { COMPANIES_PER_DAY, sheetStats } from '@/lib/company-sheet';
 
 export default async function SettingsPage() {
@@ -20,6 +22,7 @@ export default async function SettingsPage() {
   const url = databaseUrl();
   const holidays = [...(await getHolidays(db))].sort();
   const demoSync = await lastSyncReport(db);
+  const timerKey = await timerKeyMadeAt(db);
   const stats = await sheetStats(db);
   const rotation = await rotationView(db);
   const status = [
@@ -86,6 +89,7 @@ export default async function SettingsPage() {
               Demo requests from the website form (sheet <code>{process.env.INBOUND_DEMO_SHEET_ID?.trim() || INBOUND_SHEET_ID}</code>, tab <code>{process.env.INBOUND_DEMO_SHEET_TAB?.trim() || INBOUND_SHEET_TAB}</code>), read-only with the CA sheet&apos;s service account. New rows go to Puja, Anuradha, Parimal and Anchal in turn.
             </p>
             <form action={syncInboundDemosAction}><button className="btn-secondary">Sync now</button></form>
+            <TimerKey made={timerKey ? formatDateTime(timerKey) : ''} />
             <p className="mt-3 text-sm">Next request goes to <span className="font-semibold">{rotation.next.name}</span>{rotation.next.user ? (rotation.next.user !== rotation.next.name ? ` (${rotation.next.user})` : '') : <span className="text-warning-ink"> (no matching user yet)</span>}.</p>
             {rotation.recent.length > 0 && (
               <div className="mt-2 text-xs">

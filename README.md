@@ -521,8 +521,8 @@ app never writes to it.
 
 Vercel's free plan runs scheduled jobs once a day, so a free outside timer calls the sync every five minutes:
 
-1. In Vercel (Settings → Environment Variables) add `INBOUND_SYNC_SECRET`: a random string of 24+ characters (for example from a password generator). Redeploy.
-2. On cron-job.org (free), create a job: URL `https://inveck-lead-engine.vercel.app/api/cron/inbound-demos`, method GET, schedule every 5 minutes, and under Advanced add the header `Authorization` with the value `Bearer <your INBOUND_SYNC_SECRET>`.
+1. On **Settings → Inbound demo sheet**, press **Make a timer key** and copy the value shown (only once; making another replaces it). No Vercel access is needed. (`INBOUND_SYNC_SECRET` in Vercel, 24+ characters, also still works.)
+2. On cron-job.org (free), create a job: URL `https://inveck-lead-engine.vercel.app/api/cron/inbound-demos`, method GET, schedule every 5 minutes, and under Advanced add the header `Authorization` with the copied value, including `Bearer`.
 3. The job's history should show status 200 and a short JSON result (`read`, `created`, `meetings`...). A 403 means the secret doesn't match.
 
 This secret can only start the read-only sheet sync and wake the daily Morning Sample (start it when it is due, carry on
